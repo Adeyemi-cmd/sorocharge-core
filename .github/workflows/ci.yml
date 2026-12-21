@@ -216,6 +216,8 @@ jobs:
             target: verify_entry
           - crate: sorocharge-x402
             target: parse_payment_transaction
+          - crate: sorocharge-x402
+            target: decode_header_json
           - crate: sorocharge-mpp
             target: parse_payment_transaction
           - crate: sorocharge-mpp

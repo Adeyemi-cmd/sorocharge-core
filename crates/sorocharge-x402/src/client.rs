@@ -29,7 +29,9 @@ const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
 /// already observed live on testnet). The margin keeps the expiry inside
 /// the bound at the cost of a shorter authorization window.
 ///
-fn decode_header_json<T: serde::de::DeserializeOwned>(header_value: &str) -> Result<T, String> {
+pub(crate) fn decode_header_json<T: serde::de::DeserializeOwned>(
+    header_value: &str,
+) -> Result<T, String> {
     let bytes = BASE64
         .decode(header_value.trim())
         .map_err(|e| format!("base64 decode failed: {e}"))?;
@@ -80,7 +82,7 @@ impl X402Client {
     /// Selects the `accepts[]` entry naming the `exact` scheme on the
     /// Stellar network identified by `network_passphrase`, and builds the
     /// `ChargeParams` it describes for `payer`.
-    fn select_requirements_and_params(
+    pub(crate) fn select_requirements_and_params(
         payment_required: &PaymentRequired,
         network_passphrase: &str,
         payer: sorocharge_signer::Address,
