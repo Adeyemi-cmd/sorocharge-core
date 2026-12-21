@@ -16,7 +16,7 @@ use sorocharge_signer::{
 };
 use stellar_xdr::{
     AccountId, Limits, PublicKey, ReadXdr, ScAddress, SequenceNumber, SorobanCredentials,
-    TransactionEnvelope, TransactionExt, Uint256,
+    TransactionEnvelope, TransactionExt, Uint256, WriteXdr,
 };
 
 use crate::error::X402Error;
@@ -599,7 +599,32 @@ impl<'a> Facilitator<'a> {
                 reason: e.to_string(),
             })?;
 
-        let transaction_hash = response.tx_hash.unwrap_or_default();
+        let transaction_hash = response.tx_hash.clone().unwrap_or_default();
+
+        if response.status == "SUCCESS" {
+            // `"SUCCESS"` only means the landed transaction's operations did
+            // not trap on-chain — it says nothing about whether the actual
+            // balance movement matches what was verified pre-submission.
+            // State can change between the settlement simulation above and
+            // ledger close (or the token contract can be upgraded in
+            // between), so the receipt this facilitator hands back to a
+            // resource server must rest on what the landed transaction's own
+            // result meta shows, not on the simulated effects.
+            let landed_events = landed_transfer_events(&response)?;
+            if let Err(e) = verify_transfer_effects(
+                &landed_events,
+                &params.asset_contract,
+                &params.payer,
+                &params.recipient,
+                params.amount,
+            ) {
+                return Err(X402Error::SettledTransferMismatch {
+                    transaction_hash,
+                    reason: e.to_string(),
+                });
+            }
+        }
+
         Ok(SettlementResponse {
             success: response.status == "SUCCESS",
             error_reason: if response.status == "SUCCESS" {
@@ -672,6 +697,33 @@ impl<'a> Facilitator<'a> {
             signers,
         }
     }
+}
+
+/// Re-encodes the diagnostic events a landed `GetTransactionResponse`
+/// decoded from its own result meta, back to base64 XDR, so they can be fed
+/// to [`verify_transfer_effects`] exactly as the pre-submission simulation's
+/// events are.
+///
+/// `stellar_rpc_client` decodes `resultMetaXdr`'s diagnostic events into
+/// `DiagnosticEvent` values for convenience; `verify_transfer_effects` takes
+/// base64-encoded XDR (matching the shape `simulateTransaction` returns), so
+/// this bridges the two without duplicating the check for a differently
+/// shaped input.
+fn landed_transfer_events(
+    response: &stellar_rpc_client::GetTransactionResponse,
+) -> Result<Vec<String>, X402Error> {
+    response
+        .events
+        .diagnostic_events
+        .iter()
+        .map(|event| {
+            event
+                .to_xdr_base64(Limits::none())
+                .map_err(|e| X402Error::XdrEncodingFailed {
+                    reason: format!("landed diagnostic event: {e}"),
+                })
+        })
+        .collect()
 }
 
 fn tx_source_matches(source: &stellar_xdr::MuxedAccount, address: &Address) -> bool {
@@ -1041,6 +1093,64 @@ mod tests {
             "the rebuilt transaction must carry the simulation's Soroban resource data"
         );
         assert_eq!(tx.operations.len(), 1, "the operation must be preserved");
+    }
+
+    /// A landed transaction reporting `"SUCCESS"` whose own result-meta
+    /// events show a different transfer than what was verified
+    /// pre-submission must be reported as `SettledTransferMismatch`, not a
+    /// blind success — this is issue #415: `settle` must not trust
+    /// `"SUCCESS"` without checking what actually landed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settle_rejects_a_landed_transaction_whose_events_dont_match() {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let request = request_for(&params, &payer);
+
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        // The pre-submission simulation (used by `validate`/settlement
+        // re-simulation) reports the expected transfer, but the landed
+        // transaction's own result-meta events report a different
+        // recipient entirely — modeling state that changed, or a token
+        // contract upgrade, between simulation and execution.
+        let other_recipient: Address = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJ3XHA"
+            .parse()
+            .expect("valid address");
+        rpc.set_landed_events(vec![transfer_event_xdr(
+            &params.asset_contract,
+            &params.payer,
+            &other_recipient,
+            params.amount,
+        )]);
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            FacilitatorConfig::default(),
+        );
+
+        match facilitator.settle(&request).await {
+            Err(X402Error::SettledTransferMismatch {
+                transaction_hash,
+                reason,
+            }) => {
+                assert!(
+                    !transaction_hash.is_empty(),
+                    "a mismatch must still carry the landed transaction's hash"
+                );
+                assert!(
+                    !reason.is_empty(),
+                    "a mismatch must carry a reason describing what differed"
+                );
+            }
+            other => panic!("expected SettledTransferMismatch, got {other:?}"),
+        }
+        assert_eq!(
+            rpc.submitted_transactions().len(),
+            1,
+            "the transaction must still have been submitted before the landed check ran"
+        );
     }
 
     /// Issue #149: `Facilitator::supported()` is a pure function — it reads

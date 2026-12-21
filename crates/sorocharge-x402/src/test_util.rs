@@ -154,6 +154,12 @@ pub(crate) struct MockRpcState {
     account_seq_num: i64,
     min_resource_fee: u64,
     events: Vec<String>,
+    /// The diagnostic events `getTransaction` reports for the landed
+    /// transaction. Defaults (via `MockRpc::spawn`) to the same events as
+    /// the simulation, so existing tests exercising the happy path are
+    /// unaffected; `MockRpc::set_landed_events` overrides it to exercise a
+    /// simulation/landed-transaction mismatch.
+    landed_events: Mutex<Vec<String>>,
     methods: Mutex<Vec<String>>,
     submitted: Mutex<Vec<String>>,
     failing_method: Mutex<Option<String>>,
@@ -173,6 +179,7 @@ impl MockRpc {
             latest_ledger,
             account_seq_num,
             min_resource_fee,
+            landed_events: Mutex::new(events.clone()),
             events,
             methods: Mutex::new(Vec::new()),
             submitted: Mutex::new(Vec::new()),
@@ -201,6 +208,14 @@ impl MockRpc {
     /// instead of its normal result, so tests can exercise RPC failure paths.
     pub(crate) fn fail_method(&self, method: &str) {
         *self.state.failing_method.lock().expect("failing lock") = Some(method.to_string());
+    }
+
+    /// Overrides the diagnostic events `getTransaction` reports for the
+    /// landed transaction, independently of what `simulateTransaction`
+    /// reports — modeling a landed transaction whose actual on-chain effects
+    /// differ from what was simulated pre-submission.
+    pub(crate) fn set_landed_events(&self, events: Vec<String>) {
+        *self.state.landed_events.lock().expect("landed events lock") = events;
     }
 
     pub(crate) fn methods(&self) -> Vec<String> {
@@ -296,11 +311,15 @@ async fn handle_rpc(
                 "latestLedgerCloseTime": "0",
             })
         }
-        "getTransaction" => json!({
-            "status": "SUCCESS",
-            "txHash": MOCK_TX_HASH,
-            "latestLedger": state.latest_ledger,
-        }),
+        "getTransaction" => {
+            let landed_events = state.landed_events.lock().expect("landed events lock").clone();
+            json!({
+                "status": "SUCCESS",
+                "txHash": MOCK_TX_HASH,
+                "latestLedger": state.latest_ledger,
+                "diagnosticEventsXdr": landed_events,
+            })
+        }
         other => json!({
             "error": { "code": -32601, "message": format!("mock RPC has no method {other}") }
         }),

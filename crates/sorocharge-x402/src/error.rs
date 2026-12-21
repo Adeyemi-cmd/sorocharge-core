@@ -200,6 +200,28 @@ pub enum X402Error {
     /// `error_reason` carries that status, per the x402 `/settle` response
     /// shape.
     SettlementFailed { reason: String },
+    /// The transaction landed with `status == "SUCCESS"`, but the events in
+    /// its own result meta do not show the expected SEP-41 transfer that was
+    /// verified pre-submission.
+    ///
+    /// Simulation and execution can diverge: on-chain state can change
+    /// between the pre-submission simulation and actual ledger close, or the
+    /// token contract itself can be upgraded in between. `RPC` reporting
+    /// `"SUCCESS"` only means the transaction's own operations did not trap
+    /// — it says nothing about whether the specific balance movement the
+    /// payer and facilitator agreed on is what actually happened. This
+    /// variant always carries `transaction_hash`, because a resource server
+    /// acting on this receipt needs to know which landed transaction is in
+    /// question even though settlement must be treated as failed.
+    ///
+    /// Audited: the only return site is `settle` in `facilitator.rs`, after
+    /// `send_transaction_polling` returns a `"SUCCESS"` status, when
+    /// re-running `verify_transfer_effects` against the landed transaction's
+    /// own result-meta events fails.
+    SettledTransferMismatch {
+        transaction_hash: String,
+        reason: String,
+    },
 }
 
 impl fmt::Display for X402Error {
@@ -256,6 +278,14 @@ impl fmt::Display for X402Error {
                 "settlement fee {fee_stroops} stroops exceeds ceiling {ceiling_stroops} stroops"
             ),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
+            Self::SettledTransferMismatch {
+                transaction_hash,
+                reason,
+            } => write!(
+                f,
+                "landed transaction {transaction_hash} does not show the expected transfer: \
+                 {reason}"
+            ),
         }
     }
 }
