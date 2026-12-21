@@ -18,6 +18,12 @@ use crate::types::{PaymentPayload, PaymentRequired, PaymentRequirements, Stellar
 pub const PAYMENT_REQUIRED_HEADER: &str = "PAYMENT-REQUIRED";
 pub const PAYMENT_SIGNATURE_HEADER: &str = "PAYMENT-SIGNATURE";
 
+/// How much of the paid retry's response body to keep for diagnostics when
+/// it carries no decodable `PAYMENT-REQUIRED` reason. Bounded so a server
+/// cannot make this client buffer an unbounded body on a path that is
+/// purely about error reporting.
+const MAX_CAPTURED_BODY_LEN: usize = 2048;
+
 /// The default estimate of a Stellar ledger's close time, used to convert
 /// `maxTimeoutSeconds` into a ledger count when the live network estimate
 /// isn't available. Matches the spec's own fallback.
@@ -262,9 +268,33 @@ impl X402Client {
 
         if second.status() != reqwest::StatusCode::OK {
             // The signed credential has been sent; the server may have
-            // settled it before answering non-200. Surface that distinctly.
+            // settled it before answering non-200. Surface that distinctly,
+            // and — when the server explains itself via its own
+            // PAYMENT-REQUIRED header — carry that reason back too, so the
+            // caller can tell an expired-or-insufficient rejection (safe to
+            // retry with a fresh payment) apart from one that is pointless
+            // to retry.
+            let reason = second
+                .headers()
+                .get(PAYMENT_REQUIRED_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| decode_header_json::<PaymentRequired>(v).ok())
+                .and_then(|p| p.error);
+            let status = second.status().as_u16();
+            let body = if reason.is_some() {
+                None
+            } else {
+                second
+                    .text()
+                    .await
+                    .ok()
+                    .filter(|b| !b.is_empty())
+                    .map(|b| b.chars().take(MAX_CAPTURED_BODY_LEN).collect())
+            };
             return Err(X402Error::UnexpectedStatusAfterPayment {
-                status: second.status().as_u16(),
+                status,
+                reason,
+                body,
             });
         }
         Ok(second)
@@ -463,17 +493,43 @@ mod tests {
     }
 
     /// A resource that answers the unpaid request with a valid 402
-    /// challenge and the payment-bearing retry with `paid_status`.
+    /// challenge and the payment-bearing retry with `paid_status`. When
+    /// `rejection_reason` is `Some`, the paid retry also carries a
+    /// `PAYMENT-REQUIRED` header whose `error` field is that reason;
+    /// otherwise the paid retry carries no such header, with `paid_body` as
+    /// its response body.
     async fn spawn_resource_answering_paid_retry_with(
         required: PaymentRequired,
         paid_status: axum::http::StatusCode,
+        rejection_reason: Option<&str>,
+        paid_body: &str,
     ) -> String {
         let encoded = BASE64.encode(serde_json::to_vec(&required).expect("serialize"));
+        let rejection_header = rejection_reason.map(|reason| {
+            let mut rejected = required.clone();
+            rejected.error = Some(reason.to_string());
+            BASE64.encode(serde_json::to_vec(&rejected).expect("serialize"))
+        });
+        let paid_body = paid_body.to_string();
         let handler = move |headers: axum::http::HeaderMap| {
             let encoded = encoded.clone();
+            let rejection_header = rejection_header.clone();
+            let paid_body = paid_body.clone();
             async move {
                 if headers.contains_key(super::PAYMENT_SIGNATURE_HEADER) {
-                    return axum::response::IntoResponse::into_response(paid_status);
+                    let mut out = axum::http::HeaderMap::new();
+                    if let Some(rejection_header) = rejection_header {
+                        out.insert(
+                            super::PAYMENT_REQUIRED_HEADER,
+                            axum::http::HeaderValue::from_str(&rejection_header)
+                                .expect("header value"),
+                        );
+                    }
+                    return axum::response::IntoResponse::into_response((
+                        paid_status,
+                        out,
+                        paid_body,
+                    ));
                 }
                 let mut out = axum::http::HeaderMap::new();
                 out.insert(
@@ -528,6 +584,8 @@ mod tests {
             let url = spawn_resource_answering_paid_retry_with(
                 payment_required("stellar:testnet"),
                 status,
+                None,
+                "",
             )
             .await;
             let client = X402Client::new(Duration::from_secs(5)).expect("client");
@@ -538,11 +596,98 @@ mod tests {
             assert_eq!(
                 result.err(),
                 Some(X402Error::UnexpectedStatusAfterPayment {
-                    status: status.as_u16()
+                    status: status.as_u16(),
+                    reason: None,
+                    body: None,
                 }),
-                "paid retry answered {status}"
+                "paid retry answered {status} with no PAYMENT-REQUIRED header and an empty body"
             );
         }
+    }
+
+    /// Issue #408: when the paid retry's `402` carries a `PAYMENT-REQUIRED`
+    /// header with an `error` field, that reason must be decoded into
+    /// `UnexpectedStatusAfterPayment::reason` — not thrown away in favor of
+    /// a bare status code.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_402_with_an_error_reason_on_the_paid_retry_carries_the_reason() {
+        let url = spawn_resource_answering_paid_retry_with(
+            payment_required("stellar:testnet"),
+            axum::http::StatusCode::PAYMENT_REQUIRED,
+            Some("authorization entry expired"),
+            "",
+        )
+        .await;
+        let client = X402Client::new(Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x55; 32]);
+
+        let result = client.get_with_payment(&url, &signer, NETWORK, 1_000).await;
+
+        assert_eq!(
+            result.err(),
+            Some(X402Error::UnexpectedStatusAfterPayment {
+                status: axum::http::StatusCode::PAYMENT_REQUIRED.as_u16(),
+                reason: Some("authorization entry expired".to_string()),
+                body: None,
+            }),
+            "expected the server's PAYMENT-REQUIRED error reason to be carried back"
+        );
+    }
+
+    /// Issue #408: a paid retry rejected with no `PAYMENT-REQUIRED` header
+    /// (or an undecodable one) still has to leave the caller something to
+    /// debug with, bounded in size — the response body, when present.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_402_without_an_error_reason_on_the_paid_retry_carries_the_body() {
+        let url = spawn_resource_answering_paid_retry_with(
+            payment_required("stellar:testnet"),
+            axum::http::StatusCode::PAYMENT_REQUIRED,
+            None,
+            "insufficient funds",
+        )
+        .await;
+        let client = X402Client::new(Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x55; 32]);
+
+        let result = client.get_with_payment(&url, &signer, NETWORK, 1_000).await;
+
+        assert_eq!(
+            result.err(),
+            Some(X402Error::UnexpectedStatusAfterPayment {
+                status: axum::http::StatusCode::PAYMENT_REQUIRED.as_u16(),
+                reason: None,
+                body: Some("insufficient funds".to_string()),
+            }),
+            "expected the response body to be carried back when no reason could be decoded"
+        );
+    }
+
+    /// Issue #408: a `500` on the paid retry (no `PAYMENT-REQUIRED` header
+    /// at all) is the plain "neither header" case covered above, but this
+    /// pins it explicitly for the exact status the issue names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_500_on_the_paid_retry_carries_its_body() {
+        let url = spawn_resource_answering_paid_retry_with(
+            payment_required("stellar:testnet"),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            "internal error",
+        )
+        .await;
+        let client = X402Client::new(Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x55; 32]);
+
+        let result = client.get_with_payment(&url, &signer, NETWORK, 1_000).await;
+
+        assert_eq!(
+            result.err(),
+            Some(X402Error::UnexpectedStatusAfterPayment {
+                status: axum::http::StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                reason: None,
+                body: Some("internal error".to_string()),
+            }),
+            "expected the 500's body to be carried back"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
