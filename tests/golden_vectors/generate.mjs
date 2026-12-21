@@ -425,3 +425,145 @@ writeFixture(
   },
   "signed_envelope_xdr_base64",
 );
+
+// ---------------------------------------------------------------------------
+// x402 client payment TransactionEnvelope (issue #412) and the facilitator's
+// settlement signature (issue #413).
+//
+// Both are built from raw `xdr.*` constructors rather than
+// `TransactionBuilder`, because `build_payment_transaction_envelope` in
+// `crates/sorocharge-x402/src/tx.rs` sets `cond: Preconditions::None` on the
+// client-side payment transaction — a shape `TransactionBuilder` cannot
+// produce, since it always requires an explicit timeout/time bound. Building
+// the same `xdr.Transaction` fields the Rust code sets (source account, fee,
+// seqNum, cond, memo, operations, ext) one-for-one is what makes this a
+// genuine byte-for-byte diff against the reference SDK rather than a
+// reimplementation of the same assumption on both sides.
+// ---------------------------------------------------------------------------
+
+const allZeroSourceAccount = xdr.MuxedAccount.keyTypeEd25519(
+  Buffer.alloc(32, 0),
+);
+
+/// Builds the exact `TransactionEnvelope` `build_payment_transaction_envelope`
+/// produces: one `invokeHostFunction` operation calling SEP-41 `transfer`,
+/// carrying `signedEntry` as its sole authorization entry, on the all-zeros
+/// placeholder source account with fee 0, seqNum 0, no preconditions, no
+/// memo, and `TransactionExt` V0.
+function buildX402PaymentEnvelope(signedEntry) {
+  const invokeArgs = new xdr.InvokeContractArgs({
+    contractAddress: new Address(assetContract).toScAddress(),
+    functionName: "transfer",
+    args: [
+      nativeToScVal(payer, { type: "address" }),
+      nativeToScVal(recipient, { type: "address" }),
+      nativeToScVal(amount, { type: "i128" }),
+    ],
+  });
+  const hostFunction =
+    xdr.HostFunction.hostFunctionTypeInvokeContract(invokeArgs);
+  const invokeHostFunctionOp = new xdr.InvokeHostFunctionOp({
+    hostFunction,
+    auth: [signedEntry],
+  });
+  const operation = new xdr.Operation({
+    sourceAccount: null,
+    body: xdr.OperationBody.invokeHostFunction(invokeHostFunctionOp),
+  });
+  const tx = new xdr.Transaction({
+    sourceAccount: allZeroSourceAccount,
+    fee: 0,
+    seqNum: xdr.SequenceNumber.fromString("0"),
+    cond: xdr.Preconditions.precondNone(),
+    memo: xdr.Memo.memoNone(),
+    operations: [operation],
+    ext: new xdr.TransactionExt(0),
+  });
+  const v1Envelope = new xdr.TransactionV1Envelope({
+    tx,
+    signatures: [],
+  });
+  return xdr.TransactionEnvelope.envelopeTypeTx(v1Envelope);
+}
+
+const x402PaymentEnvelope = buildX402PaymentEnvelope(signedLegacyEntry);
+writeFixture(
+  "x402_payment_transaction_envelope",
+  x402PaymentEnvelope,
+  {
+    description:
+      "x402_payment_transaction_envelope: the client-side x402 payment TransactionEnvelope for a signed legacy-credential transfer — all-zeros placeholder source, fee 0, seqNum 0, no preconditions/memo, one invokeHostFunction operation",
+    network_passphrase: networkPassphrase,
+  },
+  "payment_envelope_xdr_base64",
+);
+
+// The facilitator's settlement signature (issue #413): a fixed key,
+// sequence number, and fee, with `TransactionExt::V1` (Soroban data) set —
+// `sign_transaction` in `tx.rs` hashes this transaction's
+// `TransactionSignaturePayload` and builds its `DecoratedSignature` by hand,
+// and this fixture is what diffs that output against `Transaction.sign`.
+const facilitatorKeypair = Keypair.fromRawEd25519Seed(fixedSeed(0x88));
+const settlementSeqNum = "999";
+const settlementFee = 200;
+
+function buildX402SettlementTx() {
+  const invokeArgs = new xdr.InvokeContractArgs({
+    contractAddress: new Address(assetContract).toScAddress(),
+    functionName: "transfer",
+    args: [
+      nativeToScVal(payer, { type: "address" }),
+      nativeToScVal(recipient, { type: "address" }),
+      nativeToScVal(amount, { type: "i128" }),
+    ],
+  });
+  const hostFunction =
+    xdr.HostFunction.hostFunctionTypeInvokeContract(invokeArgs);
+  const invokeHostFunctionOp = new xdr.InvokeHostFunctionOp({
+    hostFunction,
+    auth: [signedLegacyEntry],
+  });
+  const operation = new xdr.Operation({
+    sourceAccount: null,
+    body: xdr.OperationBody.invokeHostFunction(invokeHostFunctionOp),
+  });
+  const sourceAccount = xdr.MuxedAccount.keyTypeEd25519(
+    StrKey.decodeEd25519PublicKey(facilitatorKeypair.publicKey()),
+  );
+  return new xdr.Transaction({
+    sourceAccount,
+    fee: settlementFee,
+    seqNum: xdr.SequenceNumber.fromString(settlementSeqNum),
+    cond: xdr.Preconditions.precondNone(),
+    memo: xdr.Memo.memoNone(),
+    operations: [operation],
+    ext: new xdr.TransactionExt(1, mppSorobanData),
+  });
+}
+
+const settlementTxForSigning = buildX402SettlementTx();
+const settlementV1EnvelopeUnsigned = new xdr.TransactionV1Envelope({
+  tx: settlementTxForSigning,
+  signatures: [],
+});
+const settlementTransaction = TransactionBuilder.fromXDR(
+  xdr.TransactionEnvelope.envelopeTypeTx(
+    settlementV1EnvelopeUnsigned,
+  ).toXDR("base64"),
+  networkPassphrase,
+);
+settlementTransaction.sign(facilitatorKeypair);
+
+writeFixture(
+  "x402_settlement_signature",
+  settlementTransaction.toEnvelope(),
+  {
+    description:
+      "x402_settlement_signature: the facilitator's signed settlement TransactionEnvelope, TransactionExt::V1 (Soroban data), diffed against sign_transaction's hand-built DecoratedSignature",
+    facilitator_public_key: facilitatorKeypair.publicKey(),
+    settlement_seq_num: settlementSeqNum,
+    settlement_fee: settlementFee,
+    network_passphrase: networkPassphrase,
+  },
+  "signed_envelope_xdr_base64",
+);
