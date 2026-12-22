@@ -208,6 +208,12 @@ pub(crate) struct MockRpcState {
     transaction_status: Mutex<&'static str>,
     min_resource_fee: u64,
     events: Vec<String>,
+    /// The diagnostic events `getTransaction` reports for the landed
+    /// transaction. Defaults (via `MockRpc::spawn`) to the same events as
+    /// the simulation, so existing tests exercising the happy path are
+    /// unaffected; `MockRpc::set_landed_events` overrides it to exercise a
+    /// simulation/landed-transaction mismatch.
+    landed_events: Mutex<Vec<String>>,
     methods: Mutex<Vec<String>>,
     submitted: Mutex<Vec<String>>,
     failing_method: Mutex<Option<String>>,
@@ -230,6 +236,7 @@ impl MockRpc {
             bad_sequence_replies: AtomicU32::new(0),
             transaction_status: Mutex::new("SUCCESS"),
             min_resource_fee,
+            landed_events: Mutex::new(events.clone()),
             events,
             methods: Mutex::new(Vec::new()),
             submitted: Mutex::new(Vec::new()),

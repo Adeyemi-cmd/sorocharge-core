@@ -1915,6 +1915,64 @@ mod tests {
         assert_eq!(tx.operations.len(), 1, "the operation must be preserved");
     }
 
+    /// A landed transaction reporting `"SUCCESS"` whose own result-meta
+    /// events show a different transfer than what was verified
+    /// pre-submission must be reported as `SettledTransferMismatch`, not a
+    /// blind success — this is issue #415: `settle` must not trust
+    /// `"SUCCESS"` without checking what actually landed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settle_rejects_a_landed_transaction_whose_events_dont_match() {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let request = request_for(&params, &payer);
+
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        // The pre-submission simulation (used by `validate`/settlement
+        // re-simulation) reports the expected transfer, but the landed
+        // transaction's own result-meta events report a different
+        // recipient entirely — modeling state that changed, or a token
+        // contract upgrade, between simulation and execution.
+        let other_recipient: Address = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJ3XHA"
+            .parse()
+            .expect("valid address");
+        rpc.set_landed_events(vec![transfer_event_xdr(
+            &params.asset_contract,
+            &params.payer,
+            &other_recipient,
+            params.amount,
+        )]);
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            FacilitatorConfig::default(),
+        );
+
+        match facilitator.settle(&request).await {
+            Err(X402Error::SettledTransferMismatch {
+                transaction_hash,
+                reason,
+            }) => {
+                assert!(
+                    !transaction_hash.is_empty(),
+                    "a mismatch must still carry the landed transaction's hash"
+                );
+                assert!(
+                    !reason.is_empty(),
+                    "a mismatch must carry a reason describing what differed"
+                );
+            }
+            other => panic!("expected SettledTransferMismatch, got {other:?}"),
+        }
+        assert_eq!(
+            rpc.submitted_transactions().len(),
+            1,
+            "the transaction must still have been submitted before the landed check ran"
+        );
+    }
+
     /// Issue #149: `Facilitator::supported()` is a pure function — it reads
     /// the facilitator's own configured network passphrase and signer
     /// address, and does no RPC. It must return, for a given

@@ -174,7 +174,9 @@ const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
 /// already observed live on testnet). The margin keeps the expiry inside
 /// the bound at the cost of a shorter authorization window.
 ///
-fn decode_header_json<T: serde::de::DeserializeOwned>(header_value: &str) -> Result<T, String> {
+pub(crate) fn decode_header_json<T: serde::de::DeserializeOwned>(
+    header_value: &str,
+) -> Result<T, String> {
     let bytes = BASE64
         .decode(header_value.trim())
         .map_err(|e| format!("base64 decode failed: {e}"))?;
