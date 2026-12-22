@@ -226,12 +226,25 @@ pub fn parse_payment_transaction(
 /// settlement-time simulation, preserving the operations and authorization
 /// entries unchanged (per spec: "preserving all operations and auth
 /// entries").
+///
+/// `max_time_unix` bounds the transaction's validity to the facilitator's
+/// own settlement timeout: a `Preconditions::Time` precondition with
+/// `max_time_unix` as its upper bound (and no lower bound). Without this,
+/// a settlement transaction carries `Preconditions::None` and so has no
+/// upper time bound at all — if `settle` gives up on
+/// `send_transaction_polling` (a timeout or a dropped RPC connection) and
+/// reports failure, the transaction can still be included in a later
+/// ledger with nothing to stop it, so "failed" would not actually mean
+/// failed. Bounding it here means a submission that times out is *reliably*
+/// a submission that will be rejected once `max_time_unix` passes, not one
+/// that might land anyway.
 pub(crate) fn rebuild_for_settlement(
     tx: &Transaction,
     source: AccountId,
     fee: u32,
     seq_num: SequenceNumber,
     ext: TransactionExt,
+    max_time_unix: u64,
 ) -> Transaction {
     let AccountId(public_key) = source;
     Transaction {
@@ -240,7 +253,10 @@ pub(crate) fn rebuild_for_settlement(
         }),
         fee,
         seq_num,
-        cond: Preconditions::None,
+        cond: Preconditions::Time(TimeBounds {
+            min_time: TimePoint(0),
+            max_time: TimePoint(max_time_unix),
+        }),
         memo: Memo::None,
         operations: tx.operations.clone(),
         ext,

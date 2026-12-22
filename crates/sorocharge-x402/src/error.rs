@@ -5,6 +5,22 @@ use sorocharge_signer::{PolicyViolation, SorochargeError};
 /// Every failure `sorocharge-x402` can produce, on either the client or the
 /// facilitator side. Each variant names one specific, actionable failure —
 /// no bare `String` or `anyhow::Error` at this boundary, and no catch-all.
+///
+/// ## `Facilitator::verify` and `Facilitator::settle` never return `Err`
+///
+/// Every variant of this enum that originates inside `Facilitator::verify`
+/// or `Facilitator::settle` (rejected payloads, RPC failures, a fee above
+/// the configured ceiling, a failed submission — everything reachable from
+/// `Facilitator::validate`, plus settlement-specific failures) is caught at
+/// the boundary and converted into the spec-shaped wire response instead:
+/// `verify` into `VerifyResponse { is_valid: false, invalid_reason, .. }`,
+/// `settle` into `SettlementResponse { success: false, error_reason, .. }`.
+/// An embedding server mapping only the `Ok` branch of either call to its
+/// HTTP response therefore never silently turns one of these failures into
+/// a `500`. In practice both methods always return `Ok`; the `Result`
+/// signature is kept only so a future, genuinely unrecoverable failure
+/// (one with no sensible wire-response shape) has somewhere to go without
+/// a breaking signature change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum X402Error {
@@ -48,7 +64,20 @@ pub enum X402Error {
     /// credential *has* been sent: the server may have settled it before
     /// failing. A caller must not blindly re-sign and resend on this error
     /// without first confirming on-chain whether the payment settled.
-    UnexpectedStatusAfterPayment { status: u16 },
+    ///
+    /// When the retry's status was itself `402`, the server's own
+    /// `PAYMENT-REQUIRED` header is decoded and carried in `reason` (its
+    /// `error` field, when present) so a caller can tell an expired or
+    /// insufficient payment apart from a pointless-to-retry rejection,
+    /// rather than only seeing a bare status code. `body` carries the first
+    /// bytes of the response body (bounded, and only when decodable as
+    /// UTF-8) for diagnostics when no such header is present or it doesn't
+    /// decode.
+    UnexpectedStatusAfterPayment {
+        status: u16,
+        reason: Option<String>,
+        body: Option<String>,
+    },
     /// A `402` response carried no `PAYMENT-REQUIRED` header.
     MissingPaymentRequiredHeader,
     /// The server's `PAYMENT-RESPONSE` header was present on a successful
@@ -96,6 +125,33 @@ pub enum X402Error {
     ///   here too, because in both cases this facilitator cannot settle on
     ///   the requested network and the caller's correct action is the same.
     UnsupportedNetwork { network: String },
+    /// `paymentRequirements.maxTimeoutSeconds` was `0`.
+    ///
+    /// A zero timeout would make the derived `valid_until_ledger` equal to
+    /// `currentLedger`, an authorization that is already expired by the time
+    /// `verify_entry` checks it — effectively a no-op challenge that can
+    /// never be satisfied, rather than a deliberately short one.
+    ///
+    /// Audited: the only return site is the facilitator's request
+    /// validation in `facilitator.rs`, before any `valid_until_ledger` is
+    /// computed from `maxTimeoutSeconds`.
+    RequestedTimeoutIsZero,
+    /// `paymentRequirements.maxTimeoutSeconds` exceeded this facilitator's
+    /// own configured ceiling (`FacilitatorConfig::max_timeout_seconds`).
+    ///
+    /// The facilitator does not trust `maxTimeoutSeconds` as an unbounded
+    /// input: a resource server (or anyone calling `/verify` directly) could
+    /// otherwise request an authorization valid for years of ledgers, which
+    /// `verify_entry`'s `ExpirationExceedsAllowance` check exists specifically
+    /// to prevent.
+    ///
+    /// Audited: the only return site is the facilitator's request
+    /// validation in `facilitator.rs`, when `maxTimeoutSeconds` exceeds the
+    /// configured ceiling, before any `valid_until_ledger` is computed.
+    RequestedTimeoutExceedsCeiling {
+        requested_seconds: u64,
+        ceiling_seconds: u64,
+    },
     /// `sorocharge-signer` failed to build or sign the charge entry.
     ///
     /// Audited return sites:
@@ -183,7 +239,7 @@ pub enum X402Error {
     /// A call to Stellar RPC (simulate, send, get-transaction, get-ledger)
     /// failed.
     ///
-    /// Audited return sites, all in `facilitator.rs`: `getLatestLedger` and
+    /// Return sites, all in `facilitator.rs`: `getLatestLedger` and
     /// `simulateTransaction` during request validation, and `getAccount`
     /// (the facilitator's sequence number) and `simulateTransaction` during
     /// `settle`. Each wraps a failed RPC call, matching this description.
@@ -206,11 +262,12 @@ pub enum X402Error {
     /// The settlement-time simulation-derived fee exceeded the configured
     /// safety ceiling.
     ///
-    /// Audited: the only return site is `settle` in `facilitator.rs`, when
-    /// the settlement simulation's `min_resource_fee` plus
+    /// Return site: `settle` in `facilitator.rs`, when the settlement
+    /// simulation's `min_resource_fee` plus
     /// `FacilitatorConfig::inclusion_buffer_stroops` exceeds
-    /// `FacilitatorConfig::max_transaction_fee_stroops`. This matches the
-    /// description exactly; no mismatch found.
+    /// `FacilitatorConfig::max_transaction_fee_stroops`. Per this enum's
+    /// top-level doc, this never escapes `settle` as an `Err` — it is
+    /// surfaced as `SettlementResponse { success: false, error_reason, .. }`.
     FeeExceedsCeiling {
         fee_stroops: i64,
         ceiling_stroops: i64,
@@ -324,11 +381,23 @@ impl fmt::Display for X402Error {
             Self::UnexpectedStatus { status } => {
                 write!(f, "unexpected HTTP status {status} (expected 402 or 200)")
             }
-            Self::UnexpectedStatusAfterPayment { status } => write!(
-                f,
-                "unexpected HTTP status {status} on the payment-bearing retry (expected 200); \
-                 the credential was sent and may have settled"
-            ),
+            Self::UnexpectedStatusAfterPayment {
+                status,
+                reason,
+                body,
+            } => {
+                write!(
+                    f,
+                    "unexpected HTTP status {status} on the payment-bearing retry (expected 200); \
+                     the credential was sent and may have settled"
+                )?;
+                if let Some(reason) = reason {
+                    write!(f, "; server reason: {reason}")?;
+                } else if let Some(body) = body {
+                    write!(f, "; response body: {body}")?;
+                }
+                Ok(())
+            }
             Self::MissingPaymentRequiredHeader => {
                 write!(f, "402 response is missing the PAYMENT-REQUIRED header")
             }
@@ -345,6 +414,16 @@ impl fmt::Display for X402Error {
             Self::UnsupportedNetwork { network } => {
                 write!(f, "unsupported network: {network}")
             }
+            Self::RequestedTimeoutIsZero => {
+                write!(f, "maxTimeoutSeconds is 0, which produces an instantly expired authorization window")
+            }
+            Self::RequestedTimeoutExceedsCeiling {
+                requested_seconds,
+                ceiling_seconds,
+            } => write!(
+                f,
+                "maxTimeoutSeconds {requested_seconds} exceeds this facilitator's ceiling of {ceiling_seconds} seconds"
+            ),
             Self::Signing(e) => write!(f, "signing failed: {e}"),
             Self::XdrEncodingFailed { reason } => write!(f, "XDR encoding failed: {reason}"),
             Self::InvalidPaymentPayload { reason } => {
