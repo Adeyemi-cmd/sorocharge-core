@@ -114,6 +114,18 @@ pub fn verify_transfer_effects(
         });
     };
 
+    let asset = stellar_xdr::ScVal::ContractId(asset_hash.clone()).try_into().map_err(|_| {
+        SorochargeError::UnexpectedBalanceChange {
+            reason: "unable to derive asset from contract id".to_string(),
+        }
+    });
+    let issuer = match &asset {
+        Ok(stellar_xdr::Asset::CreditAlphanum4(a)) => Some(ScAddress::Account(a.issuer.clone())),
+        Ok(stellar_xdr::Asset::CreditAlphanum12(a)) => Some(ScAddress::Account(a.issuer.clone())),
+        Ok(stellar_xdr::Asset::Native) => None,
+        Err(_) => None,
+    };
+
     let mut effects: Vec<BalanceEffect> = Vec::new();
     for encoded in events {
         let event = DiagnosticEvent::from_xdr_base64(encoded, Limits::none()).map_err(|e| {
@@ -155,12 +167,18 @@ pub fn verify_transfer_effects(
             }
             // `[mint, to, …]`: the host emits this only when the sender is the
             // asset's issuer, so the missing half of the movement is the payer.
+            // We must verify that the issuer matches the payer.
             "mint" => {
                 let Some(ScVal::Address(to)) = body.topics.get(1) else {
                     return Err(SorochargeError::SimulationEventsMalformed {
                         reason: "mint event lacks a `to` address topic".to_string(),
                     });
                 };
+                if issuer.as_ref() != Some(payer) {
+                    return Err(SorochargeError::UnexpectedBalanceChange {
+                        reason: "mint event where payer is not the asset issuer".to_string(),
+                    });
+                }
                 BalanceEffect::Mint {
                     to: to.clone(),
                     amount: event_amount(&name, &body.data)?,
@@ -188,15 +206,16 @@ pub fn verify_transfer_effects(
         effects.push(effect);
     }
 
-    if effects.is_empty() {
-        return Err(SorochargeError::ExpectedTransferMissing);
-    }
-    if effects.len() > 1 {
-        return Err(SorochargeError::UnexpectedBalanceChange {
-            reason: format!("{} balance events, expected exactly one", effects.len()),
-        });
-    }
-    let matches_expected = match &effects[0] {
+    let only = match effects.as_slice() {
+        [] => return Err(SorochargeError::ExpectedTransferMissing),
+        [only] => only,
+        more => {
+            return Err(SorochargeError::UnexpectedBalanceChange {
+                reason: format!("{} balance events, expected exactly one", more.len()),
+            })
+        }
+    };
+    let matches_expected = match only {
         BalanceEffect::Transfer {
             from,
             to,
@@ -205,7 +224,10 @@ pub fn verify_transfer_effects(
         BalanceEffect::Mint {
             to,
             amount: event_amount,
-        } => to == recipient && *event_amount == amount,
+        } => {
+            let payer_is_issuer = issuer.as_ref().map_or(false, |i| i == payer);
+            payer_is_issuer && to == recipient && *event_amount == amount
+        }
         BalanceEffect::Burn {
             from,
             amount: event_amount,
@@ -622,6 +644,23 @@ mod tests {
             &asset,
             &payer,
             &someone_else(),
+            amount,
+        );
+        assert!(matches!(
+            result,
+            Err(SorochargeError::UnexpectedBalanceChange { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_an_issuer_side_mint_from_an_unrelated_admin() {
+        let f = load_issuer_mint();
+        let (asset, _payer, recipient, amount) = expected(&f);
+        let result = verify_transfer_effects(
+            &f.diagnostic_events_xdr_base64,
+            &asset,
+            &someone_else(),
+            &recipient,
             amount,
         );
         assert!(matches!(

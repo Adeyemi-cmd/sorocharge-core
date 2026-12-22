@@ -8,13 +8,35 @@
 use sorocharge_signer::{Address, ChargeParams, SignedEntry, Signer};
 use stellar_xdr::{
     AccountId, DecoratedSignature, HostFunction, Int128Parts, InvokeContractArgs,
-    InvokeHostFunctionOp, Memo, MuxedAccount, Operation, OperationBody, Preconditions, PublicKey,
-    ScAddress, ScSymbol, ScVal, SequenceNumber, Signature, SignatureHint,
+    InvokeHostFunctionOp, Limits, Memo, MuxedAccount, Operation, OperationBody, Preconditions,
+    PublicKey, ScAddress, ScSymbol, ScVal, SequenceNumber, Signature, SignatureHint,
     SorobanAuthorizationEntry, SorobanCredentials, Transaction, TransactionEnvelope,
     TransactionExt, TransactionV1Envelope, Uint256, VecM,
 };
 
 use crate::error::X402Error;
+use crate::types::MAX_TRANSACTION_LEN;
+
+/// Maximum XDR nesting depth accepted while decoding a client-supplied payment
+/// transaction envelope. A single SEP-41 transfer with one authorization entry
+/// needs far less than this; the limit exists so recursive XDR cannot exhaust
+/// the stack before any semantic check runs.
+pub const PAYMENT_TRANSACTION_XDR_MAX_DEPTH: u32 = 32;
+
+/// Maximum decoded XDR bytes accepted while decoding a client-supplied payment
+/// transaction envelope. It matches `MAX_TRANSACTION_LEN`, the base64 bound
+/// enforced at deserialization in `types.rs`.
+pub const PAYMENT_TRANSACTION_XDR_MAX_LEN: usize = MAX_TRANSACTION_LEN;
+
+/// Bounded `Limits` for decoding an untrusted base64 `TransactionEnvelope`.
+/// Shared by the facilitator and the fuzz target so the two cannot diverge.
+#[must_use]
+pub const fn payment_transaction_xdr_limits() -> Limits {
+    Limits {
+        depth: PAYMENT_TRANSACTION_XDR_MAX_DEPTH,
+        len: PAYMENT_TRANSACTION_XDR_MAX_LEN,
+    }
+}
 
 /// The all-zeros account, used as the placeholder transaction source when
 /// building the client-side payment transaction. The facilitator replaces
@@ -204,12 +226,25 @@ pub fn parse_payment_transaction(
 /// settlement-time simulation, preserving the operations and authorization
 /// entries unchanged (per spec: "preserving all operations and auth
 /// entries").
+///
+/// `max_time_unix` bounds the transaction's validity to the facilitator's
+/// own settlement timeout: a `Preconditions::Time` precondition with
+/// `max_time_unix` as its upper bound (and no lower bound). Without this,
+/// a settlement transaction carries `Preconditions::None` and so has no
+/// upper time bound at all — if `settle` gives up on
+/// `send_transaction_polling` (a timeout or a dropped RPC connection) and
+/// reports failure, the transaction can still be included in a later
+/// ledger with nothing to stop it, so "failed" would not actually mean
+/// failed. Bounding it here means a submission that times out is *reliably*
+/// a submission that will be rejected once `max_time_unix` passes, not one
+/// that might land anyway.
 pub(crate) fn rebuild_for_settlement(
     tx: &Transaction,
     source: AccountId,
     fee: u32,
     seq_num: SequenceNumber,
     ext: TransactionExt,
+    max_time_unix: u64,
 ) -> Transaction {
     let AccountId(public_key) = source;
     Transaction {
@@ -218,7 +253,10 @@ pub(crate) fn rebuild_for_settlement(
         }),
         fee,
         seq_num,
-        cond: Preconditions::None,
+        cond: Preconditions::Time(TimeBounds {
+            min_time: TimePoint(0),
+            max_time: TimePoint(max_time_unix),
+        }),
         memo: Memo::None,
         operations: tx.operations.clone(),
         ext,
@@ -593,7 +631,7 @@ mod tests {
         let envelope = build_payment_transaction_envelope(&params, &signed).unwrap();
 
         let TransactionEnvelope::Tx(v1) = envelope else {
-            unreachable!("build_payment_transaction_envelope always returns a v1 envelope")
+            panic!("build_payment_transaction_envelope always returns a v1 envelope")
         };
         // Zero operations authorizes no transfer at all, let alone a
         // single bare SEP-41 `transfer(from, to, amount)`.
@@ -662,11 +700,11 @@ mod tests {
         let envelope = build_payment_transaction_envelope(&params, &signed).unwrap();
 
         let TransactionEnvelope::Tx(v1) = envelope else {
-            unreachable!()
+            panic!()
         };
         let mut operations: Vec<_> = v1.tx.operations.iter().cloned().collect();
         let OperationBody::InvokeHostFunction(op) = &mut operations[0].body else {
-            unreachable!()
+            panic!()
         };
         let mut auth: Vec<_> = op.auth.iter().cloned().collect();
         let root = auth[0].root_invocation.clone();
@@ -718,7 +756,7 @@ mod tests {
         let signed = sign_entry(unsigned, &good, "Test SDF Network ; September 2015").unwrap();
         let envelope = build_payment_transaction_envelope(&params, &signed).unwrap();
         let TransactionEnvelope::Tx(v1) = envelope else {
-            unreachable!("build_payment_transaction_envelope always returns a v1 envelope")
+            panic!("build_payment_transaction_envelope always returns a v1 envelope")
         };
 
         let failing = FailingSigner {
@@ -764,7 +802,7 @@ mod tests {
         let signed = sign_entry(unsigned, &good, "Test SDF Network ; September 2015").unwrap();
         let envelope = build_payment_transaction_envelope(&params, &signed).unwrap();
         let TransactionEnvelope::Tx(v1) = envelope else {
-            unreachable!("build_payment_transaction_envelope always returns a v1 envelope")
+            panic!("build_payment_transaction_envelope always returns a v1 envelope")
         };
 
         let contract_signer = ContractSigner {

@@ -3,7 +3,13 @@
 //! Requires:
 //!   SOROCHARGE_TESTNET_SECRET_KEY - a funded testnet account's `S...` secret seed
 //!   SOROCHARGE_X402_RESOURCE_URL  - the x402-protected resource URL to pay for
+//!   SOROCHARGE_TESTNET_ASSET_CONTRACT - the token contract (`C...`) this client may pay in
+//!   SOROCHARGE_X402_MAX_AMOUNT    - the most this client may pay per request, in base units
 //!   SOROCHARGE_TESTNET_RPC_URL    - (optional) defaults to https://soroban-testnet.stellar.org
+//!
+//! The asset and maximum form the client's spending policy: it refuses to
+//! sign a payment in any other asset, or for more than the maximum, whatever
+//! the resource server asks for.
 //!
 //! Run with:
 //!   cargo run --example sign_x402_payment -p sorocharge-x402
@@ -12,12 +18,24 @@
 //! named by SOROCHARGE_X402_RESOURCE_URL — see examples/verify_and_settle.rs
 //! for a fully self-contained example that needs no counterparty server.
 
+// An example exits on any failure, so unwrap/expect/panic are the clearest
+// way to say so here. The workspace denies these lints in library code only
+// (see [workspace.lints.clippy] in Cargo.toml, #397), and allows them in
+// examples explicitly, here.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::indexing_slicing
+)]
+
 use std::env;
 use std::time::Duration;
 
 use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 use sorocharge_signer::{Address, Signer, SorochargeError};
-use sorocharge_x402::X402Client;
+use sorocharge_x402::{SpendingPolicy, X402Client};
 use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
 
 /// A `Signer` backed by an in-memory ed25519 keypair, built from a Stellar
@@ -63,6 +81,13 @@ async fn main() {
         .expect("set SOROCHARGE_X402_RESOURCE_URL to the x402-protected resource to pay for");
     let rpc_url = env::var("SOROCHARGE_TESTNET_RPC_URL")
         .unwrap_or_else(|_| "https://soroban-testnet.stellar.org".to_string());
+    let asset = env::var("SOROCHARGE_TESTNET_ASSET_CONTRACT").expect(
+        "set SOROCHARGE_TESTNET_ASSET_CONTRACT to the token contract this client may pay in",
+    );
+    let max_amount: i128 = env::var("SOROCHARGE_X402_MAX_AMOUNT")
+        .expect("set SOROCHARGE_X402_MAX_AMOUNT to the most this client may pay per request, in base units")
+        .parse()
+        .expect("SOROCHARGE_X402_MAX_AMOUNT must be a base-unit integer");
     let network_passphrase = "Test SDF Network ; September 2015";
 
     let signer = KeypairSigner::from_secret_seed(&secret_seed);
@@ -73,7 +98,15 @@ async fn main() {
         .expect("getLatestLedger failed")
         .sequence;
 
-    let client = X402Client::new(Duration::from_secs(30)).expect("failed to build HTTP client");
+    // Without a policy the client refuses every payment: pay only in this
+    // asset, and at most this much per request.
+    let policy = SpendingPolicy::deny_all().allow_asset(
+        sorocharge_signer::parse_address(&asset).expect("invalid asset contract address"),
+        max_amount,
+    );
+    let client = X402Client::new(Duration::from_secs(30))
+        .expect("failed to build HTTP client")
+        .with_spending_policy(policy);
 
     println!("Paying for {resource_url} as {} ...", signer.address());
     let response = client

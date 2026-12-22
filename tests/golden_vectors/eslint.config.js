@@ -5,7 +5,7 @@ export default [
     ignores: ["fixtures/**", "node_modules/**"],
   },
   {
-    files: ["generate.mjs"],
+    files: ["generate.mjs", "generate_x402.mjs"],
     languageOptions: {
       ecmaVersion: "latest",
       sourceType: "module",

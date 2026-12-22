@@ -1,0 +1,19 @@
+{
+  "referencePackage": "@x402/stellar",
+  "referenceVersion": "2.35.0",
+  "document": {
+    "kinds": [
+      {
+        "x402Version": 2,
+        "scheme": "exact",
+        "network": "stellar:testnet"
+      }
+    ],
+    "extensions": [],
+    "signers": {
+      "stellar:*": [
+        "GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO"
+      ]
+    }
+  }
+}

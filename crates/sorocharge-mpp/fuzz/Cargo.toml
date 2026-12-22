@@ -44,3 +44,10 @@ path = "fuzz_targets/roundtrip_payment_challenge.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "decode_credential_and_charge_request"
+path = "fuzz_targets/decode_credential_and_charge_request.rs"
+test = false
+doc = false
+bench = false

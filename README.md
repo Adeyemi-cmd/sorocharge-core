@@ -102,9 +102,13 @@ Pay for an x402-protected resource:
 
 ```rust
 use std::time::Duration;
-use sorocharge_x402::X402Client;
+use sorocharge_signer::parse_address;
+use sorocharge_x402::{SpendingPolicy, X402Client};
 
-let client = X402Client::new(Duration::from_secs(30))?;
+// The client refuses every payment until it has a spending policy:
+// here, at most 1 unit of one 7-decimal token per request.
+let policy = SpendingPolicy::deny_all().allow_asset(parse_address("C...")?, 10_000_000);
+let client = X402Client::new(Duration::from_secs(30))?.with_spending_policy(policy);
 let current_ledger = rpc.get_latest_ledger().await?.sequence;
 
 let response = client
@@ -117,6 +121,11 @@ let response = client
     .await?;
 ```
 
+Terms that break the policy (an asset it does not allow, an amount over that asset's
+maximum, or a recipient outside an optional allowlist) fail with
+`X402Error::SpendingPolicyViolation` before anything is signed. The client never
+follows redirects, so a payment credential is only ever sent to the URL you asked for.
+
 Run a facilitator's `/verify` and `/settle` behind your own HTTP framework:
 
 ```rust
@@ -127,7 +136,7 @@ let facilitator = Facilitator::new(
     &facilitator_signer,                              // the fee-sponsoring key
     "Test SDF Network ; September 2015".to_string(),
     FacilitatorConfig::default(),
-);
+)?;
 
 let verify_response = facilitator.verify(&verify_request).await?;
 if verify_response.is_valid {
@@ -203,8 +212,14 @@ application already runs. See
   works on-chain.
 - `sorocharge-x402`'s client defaults to the legacy (non-V2) credential
   type for the broadest facilitator compatibility, even though the spec
-  permits `AddressV2` too. `sorocharge-mpp` always uses the legacy
-  credential type — `draft-stellar-charge-00` permits nothing else.
+  permits `AddressV2` too; opt in with `X402Client::with_credential_kind`.
+  It also checks that a `402` names the requested resource URL before
+  signing, and `get_with_known_requirements` can skip the unpaid probe.
+  `sorocharge-mpp` always uses the legacy credential type —
+  `draft-stellar-charge-00` permits nothing else.
+- `Facilitator::with_networks` lets one x402 facilitator serve several
+  networks; `verify`/`settle` route by `paymentRequirements.network` and
+  `supported()` lists every configured network.
 - Neither protocol crate ever emits a delegated-signer
   (`AddressWithDelegates`) credential: x402's `exact` scheme on Stellar
   explicitly forbids it, and MPP's spec doesn't mention it at all.

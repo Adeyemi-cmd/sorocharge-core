@@ -973,6 +973,7 @@ mod tests {
             100,
             SequenceNumber(123),
             soroban_data,
+            1_800_000_000,
         );
         let envelope = sign_transaction(
             rebuilt,

@@ -4,20 +4,31 @@ mod client;
 mod error;
 mod facilitator;
 mod network;
+mod settlement;
 mod tx;
 mod types;
 
 #[cfg(test)]
 mod test_util;
 
-pub use client::X402Client;
+pub use client::{
+    PaymentRequestBuilder, PaymentResponse, X402Client, PAYMENT_REQUIRED_HEADER,
+    PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER,
+};
 pub use error::X402Error;
-pub use facilitator::{Facilitator, FacilitatorConfig};
+// The payer-side spending policy is shared with the MPP client, so it lives in
+// sorocharge-signer; re-exported so x402 callers need no direct dependency.
+pub use facilitator::{Facilitator, FacilitatorConfig, NetworkConfig, DEFAULT_RPC_TIMEOUT};
+pub use settlement::{
+    InMemorySettlementStore, SettlementKey, SettlementRecord, SettlementState, SettlementStore,
+};
+pub use sorocharge_signer::{PolicyViolation, SpendingPolicy};
 pub use types::{
     PaymentPayload, PaymentRequired, PaymentRequirements, ResourceInfo, SettleRequest,
     SettlementResponse, StellarExtra, StellarPayload, SupportedKind, SupportedResponse,
     VerifyRequest, VerifyResponse, MAX_AMOUNT_LEN, MAX_DESCRIPTION_LEN, MAX_ERROR_MESSAGE_LEN,
-    MAX_MIME_TYPE_LEN, MAX_NETWORK_LEN, MAX_SCHEME_LEN, MAX_STRKEY_LEN, MAX_URL_LEN,
+    MAX_MIME_TYPE_LEN, MAX_NETWORK_LEN, MAX_SCHEME_LEN, MAX_STRKEY_LEN, MAX_TRANSACTION_LEN,
+    MAX_URL_LEN,
 };
 
 /// Internal wire-format entry points exposed on a public path solely so this
@@ -28,40 +39,9 @@ pub use types::{
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
-    pub use crate::tx::{parse_payment_transaction, TransferArgs};
-
-    /// `sorocharge_signer::Address` is re-exported here (rather than
-    /// requiring the fuzz crate to depend on `sorocharge-signer` directly)
-    /// so `decode_header_json_fuzz` and `select_requirements_and_params_fuzz`
-    /// have a concrete type to build a fixed payer address from.
-    pub use sorocharge_signer::Address;
-    pub use crate::types::PaymentRequired;
-
-    /// Decodes a `PAYMENT-REQUIRED` header value exactly as the client does
-    /// — base64, then JSON, into [`PaymentRequired`] — on a public path so
-    /// the out-of-workspace `fuzz/` cargo-fuzz target can drive it with
-    /// arbitrary header bytes. The payer side of x402 is the first code to
-    /// touch a resource server's attacker-controlled response, so the fuzz
-    /// contract is: malformed input returns `Err`, never panics.
-    pub fn decode_header_json_fuzz(header_value: &str) -> Result<PaymentRequired, String> {
-        crate::client::decode_header_json::<PaymentRequired>(header_value)
-    }
-
-    /// Runs `X402Client`'s `accepts[]` selection and `ChargeParams`
-    /// construction over an already-decoded `PaymentRequired`, on a public
-    /// path for the same reason as [`decode_header_json_fuzz`]: a malformed
-    /// but JSON-valid payload (bad asset/amount/payTo strings, no matching
-    /// `accepts[]` entry) must return `Err`, never panic.
-    pub fn select_requirements_and_params_fuzz(
-        payment_required: &PaymentRequired,
-        network_passphrase: &str,
-        payer: Address,
-    ) -> Result<(), crate::error::X402Error> {
-        crate::client::X402Client::select_requirements_and_params(
-            payment_required,
-            network_passphrase,
-            payer,
-        )
-        .map(|_| ())
-    }
+    pub use crate::facilitator::fuzz_verify_request_json;
+    pub use crate::tx::{
+        parse_payment_transaction, payment_transaction_xdr_limits, TransferArgs,
+        PAYMENT_TRANSACTION_XDR_MAX_DEPTH, PAYMENT_TRANSACTION_XDR_MAX_LEN,
+    };
 }

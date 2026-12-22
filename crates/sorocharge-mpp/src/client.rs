@@ -4,12 +4,10 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sorocharge_signer::{
     build_charge_entry, network_id_hash, sign_entry, ChargeParams, CredentialKind, Signer,
 };
-use std::collections::BTreeMap;
 use stellar_xdr::{
     AccountId, Limits, PublicKey, ReadXdr, ScAddress, SorobanTransactionData, WriteXdr,
 };
@@ -76,34 +74,6 @@ fn parse_expires(expires: Option<&str>) -> Result<u64, MppError> {
         Some(s) => parse_rfc3339(s).ok_or_else(|| MppError::InvalidChallenge {
             reason: format!("malformed expires field: expected RFC 3339 timestamp, got: {s}"),
         }),
-        Some(s) => DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|dt| dt.with_timezone(&Utc))
-            .ok_or_else(|| MppError::InvalidChallenge {
-                reason: format!("malformed expires field: expected RFC 3339 timestamp, got: {s}"),
-            }),
-    }
-}
-
-/// Finds a `Payment` challenge among zero or more `WWW-Authenticate` headers.
-/// Method and intent support are checked after parsing so callers receive
-/// their specific unsupported-method or unsupported-intent errors.
-/// Returns the first payment challenge's parsed params so the caller can
-/// report unsupported methods and intents distinctly from a missing challenge.
-pub(crate) fn find_payment_challenge(
-    www_authenticate_headers: &[reqwest::header::HeaderValue],
-) -> Result<BTreeMap<String, String>, MppError> {
-    for header_val in www_authenticate_headers {
-        let header_str = match header_val.to_str() {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        if !header_str.to_lowercase().starts_with("payment") {
-            continue;
-        }
-        return crate::header::parse_payment_auth_params(header_str);
-        let params = crate::header::parse_payment_auth_params(header_str)?;
-        return Ok(params);
     }
 }
 
@@ -522,11 +492,10 @@ impl<'a> MppClient<'a> {
         let www_authenticate: Vec<_> = first
             .headers()
             .get_all(reqwest::header::WWW_AUTHENTICATE)
-            .into_iter()
             .iter()
             .cloned()
             .collect();
-        let params = find_payment_challenge(&www_authenticate)?;
+        let params = crate::header::find_payment_challenge(&www_authenticate)?;
 
         let id = params
             .get("id")
@@ -864,7 +833,6 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::any;
     use axum::Router;
-    use chrono::Duration as ChronoDuration;
     use sorocharge_signer::SorochargeError;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -1464,8 +1432,8 @@ mod tests {
     async fn push_mode_submits_and_presents_the_transaction_hash() {
         let resource = MockResource::spawn(charge_request(false), Some(expires_in(300))).await;
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
-        rpc.set_send_transaction_success(true);
-        rpc.set_get_transaction(crate::test_util::MockGetTransaction::Success);
+        rpc.set_send_transaction_status("PENDING");
+        rpc.set_get_transaction(crate::test_util::MockGetTransaction::Confirmed);
         let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
         let config = MppClientConfig {
             payment_mode: MppPaymentMode::Push,

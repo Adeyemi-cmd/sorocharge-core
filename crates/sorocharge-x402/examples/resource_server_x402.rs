@@ -17,6 +17,18 @@
 //!   SOROCHARGE_X402_RESOURCE_URL=http://127.0.0.1:8402/resource \
 //!   cargo run --example sign_x402_payment -p sorocharge-x402
 
+// An example exits on any failure, so unwrap/expect/panic are the clearest
+// way to say so here. The workspace denies these lints in library code only
+// (see [workspace.lints.clippy] in Cargo.toml, #397), and allows them in
+// examples explicitly, here.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::indexing_slicing
+)]
+
 use std::env;
 use std::sync::Arc;
 
@@ -73,8 +85,9 @@ impl Signer for KeypairSigner {
 }
 
 struct AppState {
-    rpc: stellar_rpc_client::Client,
-    signer: KeypairSigner,
+    /// Shared by every request: it holds the record of settled payments and
+    /// the sequence counter, which a per-request instance would lose.
+    facilitator: Facilitator<'static>,
     requirements: PaymentRequirements,
     resource: ResourceInfo,
 }
@@ -117,14 +130,7 @@ async fn resource(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
         payment_payload,
         payment_requirements: state.requirements.clone(),
     };
-    let facilitator = Facilitator::new(
-        &state.rpc,
-        &state.signer,
-        NETWORK_PASSPHRASE.to_string(),
-        FacilitatorConfig::default(),
-    );
-
-    let verdict = match facilitator.verify(&request).await {
+    let verdict = match state.facilitator.verify(&request).await {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
@@ -132,7 +138,7 @@ async fn resource(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
         return challenge(&state, verdict.invalid_reason.as_deref());
     }
 
-    let settlement: SettlementResponse = match facilitator.settle(&request).await {
+    let settlement: SettlementResponse = match state.facilitator.settle(&request).await {
         Ok(s) => s,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
@@ -164,25 +170,40 @@ async fn main() {
 
     let signer = KeypairSigner::from_secret_seed(&facilitator_seed);
     let pay_to = signer.address().to_string();
+let requirements = PaymentRequirements::builder()
+        .scheme("exact")
+        .network("stellar:testnet")
+        .amount(amount)
+        .asset(asset)
+        .pay_to(pay_to)
+        .max_timeout_seconds(60)
+        .extra(StellarExtra {
+            are_fees_sponsored: true,
+        })
+        .build()
+        .expect("valid requirements");
+
+    // Both live as long as the process, so leaking them gives the shared
+    // facilitator the 'static borrows it needs.
+    let rpc: &'static _ = Box::leak(Box::new(
+        stellar_rpc_client::Client::new(&rpc_url).expect("invalid RPC URL"),
+    ));
+    let signer: &'static KeypairSigner = Box::leak(Box::new(signer));
+    let facilitator = Facilitator::new(
+        rpc,
+        signer,
+        NETWORK_PASSPHRASE.to_string(),
+        FacilitatorConfig::default(),
+    )
+    .expect("unsupported network passphrase");
     let state = Arc::new(AppState {
-        rpc: stellar_rpc_client::Client::new(&rpc_url).expect("invalid RPC URL"),
-        requirements: PaymentRequirements {
-            scheme: "exact".to_string(),
-            network: "stellar:testnet".to_string(),
-            amount,
-            asset,
-            pay_to,
-            max_timeout_seconds: 60,
-            extra: StellarExtra {
-                are_fees_sponsored: true,
-            },
-        },
+facilitator,
+        requirements,
         resource: ResourceInfo {
             url: format!("http://{bind}/resource"),
             description: Some("local test resource".to_string()),
             mime_type: Some("text/plain".to_string()),
         },
-        signer,
     });
 
     let app = Router::new()

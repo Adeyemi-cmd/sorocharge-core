@@ -59,42 +59,32 @@ fn split_respecting_quotes(s: &str, sep: char) -> Vec<&str> {
 /// pair and turn `\"` into `"` and `\\` into `\`.
 fn unquote(value: &str) -> String {
     let value = value.trim();
-    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-        let mut result = String::with_capacity(value.len() - 2);
-        let chars: Vec<char> = value[1..value.len() - 1].chars().collect();
-        let n = chars.len();
-        let mut i = 0;
-
-        while i < n {
-            let c = chars[i];
-            if c == '\\' && i + 1 < n {
-                let next = chars[i + 1];
-                match next {
-                    '"' => {
-                        result.push('"');
-                        i += 2;
-                    }
-                    '\\' => {
-                        result.push('\\');
-                        i += 2;
-                    }
-                    _ => {
-                        // Keep the backslash and the following character as-is;
-                        // this handles edge cases gracefully.
-                        result.push('\\');
-                        result.push(next);
-                        i += 2;
-                    }
-                }
-            } else {
-                result.push(c);
-                i += 1;
-            }
+    // `strip_prefix` then `strip_suffix` needs two distinct quote characters,
+    // so a lone `"` is left as-is, as before.
+    let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        return value.to_string();
+    };
+    let mut result = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            result.push(c);
+            continue;
         }
-        result
-    } else {
-        value.to_string()
+        match chars.next() {
+            Some('"') => result.push('"'),
+            Some('\\') => result.push('\\'),
+            // Keep the backslash and the following character as-is; this
+            // handles edge cases gracefully.
+            Some(next) => {
+                result.push('\\');
+                result.push(next);
+            }
+            // A trailing lone backslash is kept.
+            None => result.push('\\'),
+        }
     }
+    result
 }
 
 /// Parses a `WWW-Authenticate` (or credential) header's `Payment
@@ -141,13 +131,10 @@ fn escape_quoted_string(value: &str) -> Result<String, MppError> {
     // The crate emits the ASCII subset of RFC 9110 quoted-strings. Reject
     // controls and non-ASCII bytes rather than silently producing a header
     // that HTTP parsers may reinterpret.
-    // Check for control characters that cannot appear in a quoted-string.
-    // We scan the original value; any byte < 0x20 or == 0x7F is invalid.
     for byte in value.as_bytes() {
         if !(0x20..=0x7e).contains(byte) {
             return Err(MppError::InvalidChallenge {
                 reason: format!("unsupported character in quoted-string value: `{value}`"),
-                reason: format!("control character in quoted-string value: `{value}`"),
             });
         }
     }
@@ -158,13 +145,29 @@ fn escape_quoted_string(value: &str) -> Result<String, MppError> {
 /// `"charge"` challenge.
 ///
 /// Values for `id`, `realm`, and `expires` are escaped per RFC 9110 so that
-/// characters like `"` and `\` do not break the header syntax.
+/// characters like `"` and `\` do not break the header syntax. `request_b64`
+/// is emitted as-is, so it must already be base64url without padding (what
+/// `encode_base64url_jcs` produces). Anything outside that alphabet is
+/// refused with [`MppError::InvalidChallenge`] rather than producing a header
+/// that does not parse back to the same values.
 pub fn build_www_authenticate_header(
     id: &str,
     realm: &str,
     request_b64: &str,
     expires: Option<&str>,
 ) -> Result<String, MppError> {
+    // `request` is not escaped: the spec defines it as base64url of the JCS
+    // charge request, which never needs it. A value outside that alphabet
+    // (a `"` or `\` above all) would end the quoted-string early, as the
+    // nightly roundtrip_payment_challenge fuzz run found, so refuse it.
+    if !request_b64
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(MppError::InvalidChallenge {
+            reason: format!("request is not unpadded base64url: `{request_b64}`"),
+        });
+    }
     let escaped_id = escape_quoted_string(id)?;
     let escaped_realm = escape_quoted_string(realm)?;
     let mut header = format!(
@@ -221,7 +224,6 @@ pub(crate) fn find_payment_challenge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
     use serde::Deserialize;
 
     #[derive(Deserialize)]
@@ -343,6 +345,7 @@ mod tests {
         let fixture = fixture("mpp_receipt.json");
         assert_eq!(encoded, fixture.encoded);
     }
+    use proptest::prelude::*;
 
     /// Verbatim (line-folding joined, as an HTTP client would hand it to
     /// us) from `draft-httpauth-payment-01`'s "Example Challenge".
@@ -415,6 +418,27 @@ mod tests {
         assert!(err.contains("JSON decode failed"));
     }
 
+    #[test]
+    fn receipt_header_is_jcs_base64url_and_round_trips() {
+        let receipt = Receipt {
+            method: "stellar".to_string(),
+            reference: "a1b2c3".to_string(),
+            status: "success".to_string(),
+            timestamp: "2026-12-20T18:00:00Z".to_string(),
+            external_id: Some("order-42".to_string()),
+        };
+
+        let encoded = encode_receipt_header(&receipt).expect("encode receipt header");
+        let decoded_bytes = BASE64URL.decode(&encoded).expect("base64url");
+        assert_eq!(
+            decoded_bytes,
+            br#"{"externalId":"order-42","method":"stellar","reference":"a1b2c3","status":"success","timestamp":"2026-12-20T18:00:00Z"}"#
+        );
+        let decoded: Receipt =
+            decode_base64url_json(&encoded).expect("client receipt decoder accepts header");
+        assert_eq!(decoded, receipt);
+    }
+
     proptest! {
         #[test]
         fn challenge_header_round_trips_ascii_quoted_string_values(
@@ -440,26 +464,33 @@ mod tests {
     }
 
     #[test]
+    fn builder_rejects_a_request_outside_the_base64url_alphabet() {
+        for request in ["\"", "\\", "a,b", "a b", "abc=", "a+b", "a/b", "é"] {
+            assert!(
+                matches!(
+                    build_www_authenticate_header("id", "realm", request, None),
+                    Err(MppError::InvalidChallenge { .. })
+                ),
+                "request {request:?} must be refused"
+            );
+        }
+        assert!(build_www_authenticate_header("id", "realm", "eyJh-_09", None).is_ok());
+    }
+
+    /// The nightly `roundtrip_payment_challenge` fuzz run's crash input
+    /// (base64 `JdsiQA==`, committed to that target's corpus): it decodes to
+    /// id `%`, an empty realm, request `"` and expires `@`. The builder used to
+    /// emit `request="""`, which parsed back as a different request.
+    #[test]
+    fn the_nightly_fuzz_crash_input_is_refused_instead_of_misparsed() {
+        assert!(matches!(
+            build_www_authenticate_header("%", "", "\"", Some("@")),
+            Err(MppError::InvalidChallenge { .. })
+        ));
+    }
+
+    #[test]
     fn builder_rejects_non_ascii_quoted_string_values() {
         assert!(build_www_authenticate_header("réalm", "api.example", "request", None).is_err());
-    #[test]
-    fn receipt_header_is_jcs_base64url_and_round_trips() {
-        let receipt = Receipt {
-            method: "stellar".to_string(),
-            reference: "a1b2c3".to_string(),
-            status: "success".to_string(),
-            timestamp: "2026-12-20T18:00:00Z".to_string(),
-            external_id: Some("order-42".to_string()),
-        };
-
-        let encoded = encode_receipt_header(&receipt).expect("encode receipt header");
-        let decoded_bytes = BASE64URL.decode(&encoded).expect("base64url");
-        assert_eq!(
-            decoded_bytes,
-            br#"{"externalId":"order-42","method":"stellar","reference":"a1b2c3","status":"success","timestamp":"2026-12-20T18:00:00Z"}"#
-        );
-        let decoded: Receipt =
-            decode_base64url_json(&encoded).expect("client receipt decoder accepts header");
-        assert_eq!(decoded, receipt);
     }
 }

@@ -194,13 +194,6 @@ pub enum MppError {
     /// serializing XDR is reported as [`MppError::XdrEncodingFailed`]
     /// instead.
     ///
-    /// Returned when:
-    /// - the credential's `Payload::Transaction` string is not a valid
-    ///   base64 `TransactionEnvelope`, in `MppServer::settle_credential`
-    ///   (pull mode);
-    /// - the `transaction_data` returned by an RPC simulation is not a valid
-    ///   base64 `SorobanTransactionData`, in `MppClient::request_with_payment`
-    ///   (unsponsored flow) and in the server's sponsored settlement.
     /// Returned when the credential's `Payload::Transaction` string is not
     /// a valid base64 `TransactionEnvelope` in pull mode, or when the
     /// client's simulation response contains malformed transaction data.
@@ -315,13 +308,6 @@ pub enum MppError {
     /// Verification succeeded but the final on-chain transaction status
     /// was `"FAILED"`.
     ///
-    /// Returned by `settle_pull_mode` in `server.rs` when RPC transaction
-    /// submission or polling fails, or when the final on-chain transaction status
-    /// is not `"SUCCESS"`. Sponsored transactions carry a `maxTime` derived
-    /// from the configured RPC timeout, so a failed result does not guarantee
-    /// that the transaction cannot still land before that deadline; it cannot
-    /// land after `maxTime` has passed.
-    /// Audited for issue #308; no mismatch found.
     /// A timeout or RPC error while polling a transaction whose hash is known
     /// is returned as a pending settlement instead; confirmation failure is
     /// not proof that the transaction failed. Errors before RPC returns a hash
@@ -534,6 +520,9 @@ impl MppError {
             | Self::UnexpectedStatus { .. }
             | Self::UnexpectedStatusAfterPayment { .. }
             | Self::InvalidReceipt { .. }
+            | Self::DigestMismatch { .. }
+            | Self::InvalidRequestDigest { .. }
+            | Self::SequenceNumberOverflow
             | Self::MissingChallenge
             | Self::FeeExceedsCeiling { .. }
             | Self::AmountExceedsMax { .. }
@@ -764,6 +753,26 @@ mod problem_details_tests {
                 MppError::RpcTimeout {
                     method: "test".into(),
                 },
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::DigestMismatch {
+                    expected: "test".into(),
+                    actual: "test".into(),
+                },
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::InvalidRequestDigest {
+                    reason: "test".into(),
+                },
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::SequenceNumberOverflow,
                 "internal-payment-error",
                 500,
             ),

@@ -21,6 +21,18 @@
 //! This submits a real transaction on Stellar testnet if both accounts are
 //! funded and the payer holds the named asset.
 
+// An example exits on any failure, so unwrap/expect/panic are the clearest
+// way to say so here. The workspace denies these lints in library code only
+// (see [workspace.lints.clippy] in Cargo.toml, #397), and allows them in
+// examples explicitly, here.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::indexing_slicing
+)]
+
 use std::env;
 
 use ed25519_dalek::{Signer as DalekSigner, SigningKey};
@@ -204,7 +216,8 @@ async fn main() {
         &facilitator_signer,
         network_passphrase.to_string(),
         FacilitatorConfig::default(),
-    );
+    )
+    .expect("unsupported network passphrase");
 
     println!("Verifying ...");
     let verify_response = facilitator

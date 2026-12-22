@@ -62,6 +62,40 @@ challenge, pick the `exact`-on-Stellar entry matching your network, build and si
 charge entry, wrap it in a transaction, and retry with `PAYMENT-SIGNATURE` attached. A
 `200` on the first `GET` (already paid, or free) is returned as-is without any of that.
 
+## POST, custom headers, and the settlement receipt
+
+For anything other than a plain `GET`, build the request with `X402Client::request`:
+
+```rust
+use sorocharge_x402::{PaymentResponse, X402Client};
+use reqwest::Method;
+
+let paid: PaymentResponse = client
+    .request(Method::POST, "https://api.example.com/complete")
+    .header("content-type", "application/json")?
+    .body(br#"{"prompt":"hello"}"#.to_vec())
+    .send_with_payment(&signer, "Test SDF Network ; September 2015", current_ledger)
+    .await?;
+
+let response = paid.response;
+let settlement = match paid.settlement {
+    Ok(Some(settlement)) => Some(settlement),
+    Ok(None) => None, // no PAYMENT-RESPONSE header
+    Err(error) => {
+        // Malformed header is distinct, but `response` is still readable.
+        eprintln!("could not decode settlement: {error}");
+        None
+    }
+};
+let body = response.text().await?;
+```
+
+The builder repeats the method, headers, and buffered body byte-for-byte on the paid
+retry. A streaming `reqwest::Body` is refused with
+`X402Error::StreamingBodyNotSupported` before any request is sent, because it cannot be
+replayed. Only a plain `GET` probe retries transport failures; a request with a custom
+method, headers, or body is sent once before payment.
+
 ## What you don't control
 
 You don't choose the asset, amount, or recipient — the resource server does, via the

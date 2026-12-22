@@ -27,6 +27,18 @@
 //! No key is ever read from the environment or committed: both keypairs are
 //! randomly generated per run and funded with testnet lumens only.
 
+// An example exits on any failure, so unwrap/expect/panic are the clearest
+// way to say so here. The workspace denies these lints in library code only
+// (see [workspace.lints.clippy] in Cargo.toml, #397), and allows them in
+// examples explicitly, here.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::indexing_slicing
+)]
+
 use std::error::Error;
 use std::time::Duration;
 

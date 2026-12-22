@@ -9,6 +9,14 @@ bump may break the API.
 
 ### Added
 
+- `SettlementStore`, with `InMemorySettlementStore` as the default, and
+  `Facilitator::with_settlement_store`. `settle` now submits a payment at
+  most once: repeats return the original outcome and concurrent duplicates
+  wait for it (#402).
+- `Facilitator::with_channel_accounts`, to settle from several fee-paying
+  accounts in parallel (#403).
+- `X402Error::UnsponsoredFeesUnsupported` and
+  `X402Error::SettlementStoreFailed`.
 - `sorocharge_signer::verify_delegated_threshold`, which enforces a
   threshold across a delegated-signer entry's signatures. `verify_entry`
   can only prove that one signature is genuine; callers that need the
@@ -52,6 +60,12 @@ bump may break the API.
 
 ### Changed
 
+- **Breaking:** `Facilitator::new` returns `Result<Self, X402Error>` and
+  rejects a passphrase it has no CAIP-2 identifier for. `supported()`
+  previously advertised `stellar:testnet` in that case (#401).
+- `Facilitator::settle` reports a transaction that failed on-chain as a
+  `SettlementResponse` with `success: false` and the transaction hash, as
+  already documented, instead of `SettlementFailed`.
 - `stellar-xdr` and `stellar-rpc-client` are pinned to 30.0.0 and
   `stellar-strkey` to 1.0.0, matching live testnet protocol 30 (pubnet was
   at 29 when checked). Being behind on XDR is a correctness risk when
@@ -73,6 +87,10 @@ bump may break the API.
 
 ### Fixed
 
+- The x402 client and facilitator refuse `extra.areFeesSponsored: false`
+  instead of ignoring it; the spec defines only the sponsored flow (#400).
+- Concurrent x402 settles no longer reuse a sequence number, and a
+  `txBadSeq` rejection resyncs from the ledger and retries once (#403).
 - **Signature key binding**: `verify_entry` verified the embedded signature
   against whatever public key the signature SCVal claimed, without comparing
   that key to the credential's account. A signed entry claiming account A

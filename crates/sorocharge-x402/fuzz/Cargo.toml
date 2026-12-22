@@ -34,8 +34,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "decode_header_json"
-path = "fuzz_targets/decode_header_json.rs"
+name = "verify_request_json"
+path = "fuzz_targets/verify_request_json.rs"
 test = false
 doc = false
 bench = false
