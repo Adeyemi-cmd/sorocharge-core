@@ -22,3 +22,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"] }
 [dev-dependencies]
 serde_json = { workspace = true }
 stellar-rpc-client = { workspace = true }
+
+[lints]
+workspace = true

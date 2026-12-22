@@ -41,7 +41,33 @@ Both are committed as raw XDR bytes. Add more by building an envelope in a
 test and writing `envelope.to_xdr(Limits::none())` under
 `fuzz/corpus/parse_payment_transaction/`.
 
+`fuzz/corpus/parse_payment_auth_params/` holds `WWW-Authenticate: Payment`
+header values: the spec fixture challenge, one with escaped `\"` and `\\` in
+quoted-strings, one with a value ending in an escaped backslash, and the bare
+`Payment` scheme with no parameters.
+
+`fuzz/corpus/roundtrip_payment_challenge/` holds a seed whose four quarters
+are plain field values, and the regression input
+`e79cf030b2ca90ae28edc41db3149b9fca95b07a`: bytes `25 db 22 40`, the crash
+the nightly job found on 2026-12-22. It splits into request `"`, which
+`build_www_authenticate_header` used to emit unescaped, so the header parsed
+back as a different request. The builder now refuses a request outside
+base64url, and replaying this corpus on every pull request keeps it that way.
+
 The target reaches the parser through the `fuzzing`-gated
 `sorocharge_mpp::fuzzing::parse_payment_transaction` re-export. The parser
 lives in the crate-private `tx` module, so that re-export is the only way
 out-of-crate code (such as this harness) can reach it.
+
+## `decode_credential_and_charge_request`
+
+Feeds arbitrary bytes to the decoders the server runs on untrusted client
+input: the JSON `Credential` and the base64url `ChargeRequest` that the
+credential's challenge echoes back. The seed corpus holds the pull and push
+credentials from the golden vectors (`tests/golden_vectors/fixtures`) and the
+request they carry.
+
+```sh
+cd crates/sorocharge-mpp/fuzz
+cargo fuzz run decode_credential_and_charge_request -- -max_total_time=60
+```

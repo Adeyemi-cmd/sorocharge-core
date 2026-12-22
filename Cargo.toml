@@ -30,6 +30,18 @@ axum = { version = "=0.8.9" }
 jiff = { version = "=1.1.1" }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 
+# CLAUDE.md §4/§8 forbid unwrap()/expect() outside #[cfg(test)]; a panic,
+# an unreachable!() or an unchecked index is the same failure (a crash on input
+# the code did not expect), so all five are denied in library code. Unit tests
+# opt out through clippy.toml; examples and benches with an explicit allow at
+# the top of the file. `clippy -D warnings` in CI fails on a new violation.
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+
 [profile.release]
 codegen-units = 1
 lto = "thin"

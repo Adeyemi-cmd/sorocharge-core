@@ -32,3 +32,10 @@ path = "fuzz_targets/parse_payment_transaction.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "verify_request_json"
+path = "fuzz_targets/verify_request_json.rs"
+test = false
+doc = false
+bench = false

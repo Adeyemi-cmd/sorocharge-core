@@ -61,3 +61,33 @@ To extend the corpus:
 3. Commit the new corpus file. Any raw bytes that decode are also welcome as
    corpus entries — the committed fixtures are just a high-quality starting
    point.
+
+## Corpus replay on every pull request, and crash regressions
+
+The nightly `fuzz` job searches for new failures. The `fuzz-corpus` job in
+`.github/workflows/ci.yml` runs on every push and pull request and does
+something cheaper: for every target that `cargo fuzz list` reports in each of
+the three crates, it replays the committed corpus once, without mutating it:
+
+```sh
+cargo fuzz run <target> corpus/<target> -- -runs=0
+```
+
+The job fails on any crash, and it also fails if a target has no committed
+corpus, since there would be nothing to replay. Run the same command locally
+from inside a crate's `fuzz/` directory to check before you push.
+
+When the nightly job finds a crash:
+
+1. Download the `fuzz-crash-<crate>-<target>` artifact from the failed run.
+   The job uploads it on failure, and the log also prints the input as
+   `Base64: ...`.
+2. Reproduce it: `cargo fuzz run <target> <path-to-crash-file>`.
+3. Fix the bug, and in the same pull request commit the input to
+   `fuzz/corpus/<target>/`, named by its SHA-1 as libFuzzer names corpus
+   entries (`sha1sum <file>`).
+
+From then on every pull request replays that input, so the crash cannot come
+back unnoticed. The first entry made this way is
+`sorocharge-mpp/fuzz/corpus/roundtrip_payment_challenge/e79cf030b2ca90ae28edc41db3149b9fca95b07a`
+(see that crate's README).

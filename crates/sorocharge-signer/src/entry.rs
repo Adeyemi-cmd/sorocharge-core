@@ -272,10 +272,11 @@ fn build_delegated_credentials(
         })
         .collect::<Result<_, _>>()?;
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    for pair in keyed.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            return Err(SorochargeError::DuplicateDelegateSigner);
-        }
+    if keyed
+        .windows(2)
+        .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
+    {
+        return Err(SorochargeError::DuplicateDelegateSigner);
     }
 
     let delegate_nodes: Vec<SorobanDelegateSignature> = keyed

@@ -117,6 +117,28 @@ pub struct MppServerConfig {
     pub hmac_key: Option<Vec<u8>>,
 }
 
+/// Checks the upper time bound of an unsponsored transaction against the
+/// challenge expiry.
+///
+/// The bound exists so a payer's transaction cannot outlive its challenge. In
+/// Stellar a `maxTime` of `0` means "no upper bound": the transaction never
+/// expires. Zero is therefore rejected explicitly, as it would otherwise pass
+/// the `maxTime > expires_at` comparison and be the one value that escapes the
+/// check (issue #426; the check itself was added in #12).
+fn check_unsponsored_max_time(max_time: u64, expires_at: u64) -> Result<(), MppError> {
+    if max_time == 0 {
+        return Err(MppError::VerificationFailed {
+            reason: "timeBounds.maxTime must not be 0 (0 means the transaction has no upper bound)"
+                .to_string(),
+        });
+    }
+    if max_time > expires_at {
+        return Err(MppError::VerificationFailed {
+            reason: "timeBounds.maxTime exceeds the challenge expiry".to_string(),
+        });
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod issue_regression_tests {
     use super::*;
@@ -1117,12 +1139,7 @@ impl<'a> MppServer<'a> {
                 });
             }
         } else if let Preconditions::Time(bounds) = &tx.cond {
-            let max_allowed = expires_at;
-            if bounds.max_time.0 > max_allowed {
-                return Err(MppError::VerificationFailed {
-                    reason: "timeBounds.maxTime exceeds the challenge expiry".to_string(),
-                });
-            }
+            check_unsponsored_max_time(bounds.max_time.0, expires_at)?;
         } else {
             return Err(MppError::VerificationFailed {
                 reason: "unsponsored transaction must set timeBounds".to_string(),
@@ -1242,7 +1259,7 @@ impl<'a> MppServer<'a> {
             let source_parts: Vec<&str> = source.split(':').collect();
             let source_address = if source_parts.len() >= 5 {
                 // take the last part after did:pkh:stellar:{network}:
-                source_parts[source_parts.len() - 1]
+                source_parts.last().copied().unwrap_or(source.as_str())
             } else {
                 source.as_str()
             };
@@ -1390,12 +1407,7 @@ impl<'a> MppServer<'a> {
                 });
             }
         } else if let Preconditions::Time(bounds) = &tx.cond {
-            let max_allowed = expires_at;
-            if bounds.max_time.0 > max_allowed {
-                return Err(MppError::VerificationFailed {
-                    reason: "timeBounds.maxTime exceeds the challenge expiry".to_string(),
-                });
-            }
+            check_unsponsored_max_time(bounds.max_time.0, expires_at)?;
         } else {
             return Err(MppError::VerificationFailed {
                 reason: "unsponsored transaction must set timeBounds".to_string(),
@@ -1611,9 +1623,9 @@ fn hmac_binding(key: &[u8], request_b64: &str, realm: &str, network: &str, inten
     // suffices. We use the full algorithm here for correctness.
     fn block_pad(key: &[u8], opad_byte: u8) -> Vec<u8> {
         let mut padded = vec![opad_byte; 64];
-        let len = key.len().min(64);
-        for i in 0..len {
-            padded[i] ^= key[i];
+        // `zip` stops at the shorter of the two, i.e. at min(key.len(), 64).
+        for (byte, key_byte) in padded.iter_mut().zip(key) {
+            *byte ^= key_byte;
         }
         padded
     }
@@ -1644,9 +1656,10 @@ fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
+    // 64 hex digits make exactly 32 two-digit chunks, one per output byte.
+    for (byte, chunk) in out.iter_mut().zip(s.as_bytes().chunks(2)) {
         let byte_str = std::str::from_utf8(chunk).ok()?;
-        out[i] = u8::from_str_radix(byte_str, 16).ok()?;
+        *byte = u8::from_str_radix(byte_str, 16).ok()?;
     }
     Some(out)
 }
@@ -1684,7 +1697,15 @@ pub struct InMemoryConsumedHashStore {
 
 impl ConsumedHashStore for InMemoryConsumedHashStore {
     fn insert_if_absent(&self, hash_hex: &str) -> bool {
-        let mut set = self.consumed.lock().expect("consumed hash set lock");
+        // A poisoned lock means another thread panicked while holding it.
+        // Inserting into a HashSet cannot leave it half-updated (it only
+        // panics on allocation failure, which aborts), so the set is still
+        // the true record of consumed hashes: keep using it rather than
+        // panicking here and losing the at-most-once guarantee.
+        let mut set = self
+            .consumed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if set.contains(hash_hex) {
             return false;
         }
@@ -1694,13 +1715,7 @@ impl ConsumedHashStore for InMemoryConsumedHashStore {
 }
 
 fn hex_encode_32(bytes: [u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(64);
-    for byte in bytes {
-        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    encoded
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -2292,6 +2307,72 @@ mod tests {
         }
     }
 
+    /// `maxTime == 0` means "no upper bound" in Stellar, so an unsponsored
+    /// transaction carrying it must be rejected rather than slipping past the
+    /// `maxTime > expires` comparison (issue #426).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unsponsored_settle_rejects_unbounded_max_time_zero() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let payer = TestSigner::from_seed([0x33; 32]);
+
+        let params = charge_params(&payer.address(), CURRENT_LEDGER + 10);
+        let entry = signed_entry(&params, &payer);
+
+        let tx = build_unsponsored_transaction(
+            &params,
+            &entry,
+            account_id(&payer.address()),
+            SequenceNumber(ACCOUNT_SEQ_NUM),
+            200,
+            SorobanTransactionData::default(),
+            0,
+        )
+        .expect("unsponsored transaction");
+        let Preconditions::Time(bounds) = &tx.cond else {
+            panic!("unsponsored transaction must carry time bounds");
+        };
+        assert_eq!(bounds.max_time.0, 0, "the test needs an unbounded maxTime");
+        let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx,
+            signatures: VecM::default(),
+        });
+        let transaction = envelope
+            .to_xdr_base64(Limits::none())
+            .expect("encode envelope");
+
+        let expected = charge_request(false);
+        let mut credential = credential_for(&expected, Payload::Transaction { transaction });
+        credential.challenge.expires = Some(format_rfc3339(now_unix_seconds().saturating_add(60)));
+
+        let server = MppServer::new(
+            &rpc_client,
+            &payer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+        let result = server
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
+            .await;
+
+        match result {
+            Err(MppError::VerificationFailed { reason }) => {
+                assert!(
+                    reason.contains("maxTime must not be 0"),
+                    "unexpected rejection reason: {reason}"
+                );
+            }
+            other => panic!("expected an unbounded maxTime rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unsponsored_max_time_check_rejects_zero_and_late_but_accepts_in_window() {
+        assert!(check_unsponsored_max_time(0, 1_000).is_err());
+        assert!(check_unsponsored_max_time(1_001, 1_000).is_err());
+        assert!(check_unsponsored_max_time(1_000, 1_000).is_ok());
+        assert!(check_unsponsored_max_time(1, 1_000).is_ok());
+    }
     #[tokio::test]
     async fn push_mode_invalid_hash_returns_invalid_credential() {
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;

@@ -44,11 +44,58 @@ pub mod fuzzing {
     };
     pub use crate::tx::{parse_payment_transaction, TransferArgs};
 
+    /// Decodes the client's credential as the server does: JSON bytes into a
+    /// [`Credential`](crate::Credential). Malformed input is an `Err`.
+    pub fn decode_credential(data: &[u8]) -> Result<crate::Credential, String> {
+        serde_json::from_slice(data).map_err(|e| e.to_string())
+    }
+
+    /// Decodes the echoed base64url challenge request into a
+    /// [`ChargeRequest`](crate::ChargeRequest), as the server does for
+    /// `credential.challenge.request`. Malformed input is an `Err`.
+    pub fn decode_charge_request(encoded: &str) -> Result<crate::ChargeRequest, String> {
+        crate::header::decode_base64url_json(encoded)
+    }
     /// Maximum raw XDR bytes accepted by the transaction-envelope decoder.
     pub const MAX_TRANSACTION_XDR_BYTES: usize = crate::types::MAX_TRANSACTION_XDR_BYTES;
 
     /// Returns the same bounded limits used for transaction settlement.
     pub fn transaction_envelope_limits() -> stellar_xdr::Limits {
         crate::types::transaction_xdr_limits()
+    }
+}
+
+#[cfg(all(test, feature = "fuzzing"))]
+mod fuzz_seed_tests {
+    use super::fuzzing::{decode_charge_request, decode_credential};
+
+    fn seed(name: &str) -> Vec<u8> {
+        let path = format!(
+            "{}/fuzz/corpus/decode_credential_and_charge_request/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read(path).expect("fuzz seed must exist")
+    }
+
+    #[test]
+    fn seed_credentials_and_request_decode() {
+        for name in ["credential_pull.json", "credential_push.json"] {
+            let credential = decode_credential(&seed(name)).expect("seed credential decodes");
+            let request =
+                decode_charge_request(&credential.challenge.request).expect("echoed request");
+            assert_eq!(request.method_details.network, "stellar:testnet");
+        }
+        let encoded = String::from_utf8(seed("charge_request_b64url")).expect("ascii seed");
+        assert!(decode_charge_request(&encoded).is_ok());
+    }
+
+    #[test]
+    fn malformed_input_is_an_error_not_a_panic() {
+        assert!(decode_credential(b"").is_err());
+        assert!(decode_credential(b"{\"challenge\":").is_err());
+        assert!(decode_credential(&[0xff, 0xfe, 0x00]).is_err());
+        assert!(decode_charge_request("").is_err());
+        assert!(decode_charge_request("!!not base64url!!").is_err());
+        assert!(decode_charge_request("e30").is_err());
     }
 }

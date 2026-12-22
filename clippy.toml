@@ -1,0 +1,9 @@
+# Test code may unwrap, expect, panic and index freely: a test that panics is
+# a failing test, which is the point. The same lints are denied in library code
+# (see [workspace.lints.clippy] in Cargo.toml). These options cover #[test]
+# functions and #[cfg(test)] modules; examples and benches allow the lints
+# explicitly at the top of each file instead.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true

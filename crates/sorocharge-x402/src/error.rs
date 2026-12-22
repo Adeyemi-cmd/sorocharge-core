@@ -1,6 +1,6 @@
 use core::fmt;
 
-use sorocharge_signer::SorochargeError;
+use sorocharge_signer::{PolicyViolation, SorochargeError};
 
 /// Every failure `sorocharge-x402` can produce, on either the client or the
 /// facilitator side. Each variant names one specific, actionable failure —
@@ -285,6 +285,18 @@ pub enum X402Error {
     /// `error_reason` carries that status, per the x402 `/settle` response
     /// shape.
     SettlementFailed { reason: String },
+/// The amount is not a positive integer string.
+    InvalidAmount { amount: String },
+    /// The asset string is not a valid Stellar contract address (C...). concurrency/parsing check.
+    InvalidAsset { asset: String },
+    /// The pay_to string is not a valid Stellar account address (G...). concurrency/parsing check.
+    InvalidPayTo { pay_to: String },
+    /// The network string is not supported or malformed.
+    InvalidNetwork { network: String },
+    /// The scheme string is invalid or unsupported.
+    InvalidScheme { scheme: String },
+    /// The max_timeout_seconds is invalid or zero.
+    InvalidMaxTimeoutSeconds { max_timeout_seconds: u64 },
     /// The transaction was submitted (or may have been submitted) but the
     /// facilitator timed out waiting for `sendTransaction` / confirmation.
     ///
@@ -318,6 +330,38 @@ pub enum X402Error {
     /// [`Facilitator::with_networks`](crate::Facilitator::with_networks) was
     /// given no networks. A facilitator must serve at least one.
     NoNetworksConfigured,
+    /// The terms the client was about to pay broke its
+    /// [`SpendingPolicy`](sorocharge_signer::SpendingPolicy): an asset it does
+    /// not allow, an amount above that asset's maximum per payment, or a
+    /// recipient it does not allow. The inner [`PolicyViolation`] says which.
+    ///
+    /// Checked before anything is built or signed, for terms from a `402` and
+    /// for caller-supplied cached terms alike, so nothing has been sent.
+    /// Under the default policy every payment is refused this way until the
+    /// caller allows assets with `X402Client::with_spending_policy`.
+    SpendingPolicyViolation(PolicyViolation),
+    /// The unpaid request was answered with a redirect (`3xx`). The client
+    /// never follows redirects: a `402` served by an origin the caller did not
+    /// name is a request to pay a stranger. Nothing has been signed or sent.
+    ///
+    /// `location` is the `Location` header, when present, so a caller that
+    /// trusts the new address can request it directly.
+    RedirectRefused {
+        status: u16,
+        location: Option<String>,
+    },
+    /// The payment-bearing request was answered with a redirect (`3xx`). The
+    /// credential reached only the origin the caller requested; the redirect
+    /// was not followed, so it was never sent anywhere else.
+    ///
+    /// Distinct from [`X402Error::RedirectRefused`] because a signed
+    /// credential *has* been sent to that origin, which may already have
+    /// settled it. As with [`X402Error::UnexpectedStatusAfterPayment`], do not
+    /// re-sign and resend without first confirming on-chain whether it settled.
+    RedirectRefusedAfterPayment {
+        status: u16,
+        location: Option<String>,
+    },
 }
 
 impl fmt::Display for X402Error {
@@ -409,6 +453,12 @@ impl fmt::Display for X402Error {
                 "settlement fee {fee_stroops} stroops exceeds ceiling {ceiling_stroops} stroops"
             ),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
+Self::InvalidAmount { amount } => write!(f, "invalid amount: {amount}"),
+            Self::InvalidAsset { asset } => write!(f, "invalid asset contract address: {asset}"),
+            Self::InvalidPayTo { pay_to } => write!(f, "invalid pay_to account address: {pay_to}"),
+            Self::InvalidNetwork { network } => write!(f, "invalid network: {network}"),
+            Self::InvalidScheme { scheme } => write!(f, "invalid scheme: {scheme}"),
+            Self::InvalidMaxTimeoutSeconds { max_timeout_seconds } => write!(f, "invalid max_timeout_seconds: {max_timeout_seconds}"),
             Self::SettlementUnknown { reason } => {
                 write!(f, "settlement outcome unknown: {reason}")
             }
@@ -434,11 +484,39 @@ impl fmt::Display for X402Error {
                     "a facilitator must be configured with at least one network"
                 )
             }
+            Self::SpendingPolicyViolation(violation) => {
+                write!(f, "payment refused before signing: {violation}")
+            }
+            Self::RedirectRefused { status, location } => write!(
+                f,
+                "the unpaid request was redirected ({status}{}); redirects are not followed, \
+                 and nothing was signed",
+                location_suffix(location.as_deref())
+            ),
+            Self::RedirectRefusedAfterPayment { status, location } => write!(
+                f,
+                "the payment-bearing request was redirected ({status}{}); the redirect was not \
+                 followed, but the credential reached the requested origin, which may have \
+                 settled it",
+                location_suffix(location.as_deref())
+            ),
         }
     }
 }
 
 impl std::error::Error for X402Error {}
+
+/// `" to <location>"` for a redirect message, or nothing when the response
+/// carried no `Location` header.
+fn location_suffix(location: Option<&str>) -> String {
+    location.map(|l| format!(" to {l}")).unwrap_or_default()
+}
+
+impl From<PolicyViolation> for X402Error {
+    fn from(violation: PolicyViolation) -> Self {
+        Self::SpendingPolicyViolation(violation)
+    }
+}
 
 impl From<SorochargeError> for X402Error {
     fn from(e: SorochargeError) -> Self {

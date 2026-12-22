@@ -102,9 +102,13 @@ Pay for an x402-protected resource:
 
 ```rust
 use std::time::Duration;
-use sorocharge_x402::X402Client;
+use sorocharge_signer::parse_address;
+use sorocharge_x402::{SpendingPolicy, X402Client};
 
-let client = X402Client::new(Duration::from_secs(30))?;
+// The client refuses every payment until it has a spending policy:
+// here, at most 1 unit of one 7-decimal token per request.
+let policy = SpendingPolicy::deny_all().allow_asset(parse_address("C...")?, 10_000_000);
+let client = X402Client::new(Duration::from_secs(30))?.with_spending_policy(policy);
 let current_ledger = rpc.get_latest_ledger().await?.sequence;
 
 let response = client
@@ -116,6 +120,11 @@ let response = client
     )
     .await?;
 ```
+
+Terms that break the policy (an asset it does not allow, an amount over that asset's
+maximum, or a recipient outside an optional allowlist) fail with
+`X402Error::SpendingPolicyViolation` before anything is signed. The client never
+follows redirects, so a payment credential is only ever sent to the URL you asked for.
 
 Run a facilitator's `/verify` and `/settle` behind your own HTTP framework:
 

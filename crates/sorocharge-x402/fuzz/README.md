@@ -35,3 +35,19 @@ The target reaches the parser through the `fuzzing`-gated
 `sorocharge_x402::fuzzing::parse_payment_transaction` re-export. The parser
 lives in the crate-private `tx` module, so that re-export is the only way
 out-of-crate code (such as this harness) can reach it.
+
+## `verify_request_json`
+
+Feeds arbitrary bytes to the JSON `VerifyRequest` the facilitator's `/verify`
+and `/settle` endpoints accept, then runs the offline checks of
+`Facilitator::validate` (protocol fields, sponsorship, network routing,
+envelope decoding, facilitator-address rules) through the `fuzzing`-gated
+`sorocharge_x402::fuzzing::fuzz_verify_request_json`. The RPC-dependent half is
+never reached and the RPC client points at a closed local port, so the target
+runs offline. The corpus seed `corpus/verify_request_json/reference_verify_request.json` is the
+reference-generated `VerifyRequest` from `tests/golden_vectors/fixtures`.
+
+```sh
+cd crates/sorocharge-x402/fuzz
+cargo fuzz run verify_request_json -- -max_total_time=60
+```

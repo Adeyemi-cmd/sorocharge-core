@@ -624,6 +624,219 @@ pub struct SupportedResponse {
     pub signers: BTreeMap<String, Vec<String>>,
 }
 
+/// A validated builder for [`PaymentRequirements`].
+#[derive(Debug, Clone)]
+pub struct PaymentRequirementsBuilder {
+    scheme: String,
+    network: String,
+    amount: String,
+    asset: String,
+    pay_to: String,
+    max_timeout_seconds: u64,
+    are_fees_sponsored: bool,
+}
+
+impl PaymentRequirementsBuilder {
+    /// Creates a new builder with default values.
+    pub fn new() -> Self {
+        Self {
+            scheme: "exact".to_string(),
+            network: "stellar:testnet".to_string(),
+            amount: "1000000".to_string(),
+            asset: "".to_string(),
+            pay_to: "".to_string(),
+            max_timeout_seconds: 60,
+            are_fees_sponsored: true,
+        }
+    }
+
+    pub fn scheme(mut self, scheme: impl Into<String>) -> Self {
+        self.scheme = scheme.into();
+        self
+    }
+
+    pub fn network(mut self, network: impl Into<String>) -> Self {
+        self.network = network.into();
+        self
+    }
+
+    pub fn amount(mut self, amount: impl Into<String>) -> Self {
+        self.amount = amount.into();
+        self
+    }
+
+    pub fn asset(mut self, asset: impl Into<String>) -> Self {
+        self.asset = asset.into();
+        self
+    }
+
+    pub fn pay_to(mut self, pay_to: impl Into<String>) -> Self {
+        self.pay_to = pay_to.into();
+        self
+    }
+
+    pub fn max_timeout_seconds(mut self, max_timeout_seconds: u64) -> Self {
+        self.max_timeout_seconds = max_timeout_seconds;
+        self
+    }
+
+    pub fn are_fees_sponsored(mut self, are_fees_sponsored: bool) -> Self {
+        self.are_fees_sponsored = are_fees_sponsored;
+        self
+    }
+
+    /// Validates all fields and builds the [`PaymentRequirements`].
+    pub fn build(self) -> Result<PaymentRequirements, crate::error::X402Error> {
+        if self.scheme != "exact" {
+            return Err(crate::error::X402Error::InvalidScheme {
+                scheme: self.scheme,
+            });
+        }
+        if self.network != "stellar:testnet" && self.network != "stellar:pubnet" {
+            return Err(crate::error::X402Error::UnsupportedNetwork {
+                network: self.network,
+            });
+        }
+        let parsed_amount = self.amount.parse::<i128>().map_err(|_| crate::error::X402Error::InvalidAmount {
+            amount: self.amount.clone(),
+        })?;
+        if parsed_amount <= 0 {
+            return Err(crate::error::X402Error::InvalidAmount {
+                amount: self.amount.clone(),
+            });
+        }
+        let _ = stellar_strkey::Contract::from_string(&self.asset).map_err(|_| {
+            crate::error::X402Error::InvalidAsset {
+                asset: self.asset.clone(),
+            }
+        })?;
+        let _ = stellar_strkey::ed25519::PublicKey::from_string(&self.pay_to).map_err(|_| {
+            crate::error::X402Error::InvalidPayTo {
+                pay_to: self.pay_to.clone(),
+            }
+        })?;
+        if self.max_timeout_seconds == 0 {
+            return Err(crate::error::X402Error::InvalidMaxTimeoutSeconds {
+                max_timeout_seconds: self.max_timeout_seconds,
+            });
+        }
+
+        Ok(PaymentRequirements {
+            scheme: self.scheme,
+            network: self.network,
+            amount: self.amount,
+            asset: self.asset,
+            pay_to: self.pay_to,
+            max_timeout_seconds: self.max_timeout_seconds,
+            extra: StellarExtra {
+                are_fees_sponsored: self.are_fees_sponsored,
+            },
+        })
+    }
+}
+
+impl Default for PaymentRequirementsBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A validated builder for [`PaymentRequired`].
+#[derive(Debug, Clone)]
+pub struct PaymentRequiredBuilder {
+    x402_version: u32,
+    error: Option<String>,
+    resource_url: String,
+    description: Option<String>,
+    mime_type: Option<String>,
+    accepts: Vec<PaymentRequirements>,
+    extensions: serde_json::Map<String, serde_json::Value>,
+}
+
+impl PaymentRequiredBuilder {
+    pub fn new() -> Self {
+        Self {
+            x402_version: 2,
+            error: None,
+            resource_url: "".to_string(),
+            description: None,
+            mime_type: None,
+            accepts: Vec::new(),
+            extensions: serde_json::Map::new(),
+        }
+    }
+
+    pub fn x402_version(mut self, version: u32) -> Self {
+        self.x402_version = version;
+        self
+    }
+
+    pub fn error(mut self, error: impl Into<String>) -> Self {
+        self.error = Some(error.into());
+        self
+    }
+
+    pub fn resource_url(mut self, url: impl Into<String>) -> Self {
+        self.resource_url = url.into();
+        self
+    }
+
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    pub fn mime_type(mut self, mime_type: impl Into<String>) -> Self {
+        self.mime_type = Some(mime_type.into());
+        self
+    }
+
+    pub fn accepts(mut self, accepts: Vec<PaymentRequirements>) -> Self {
+        self.accepts = accepts;
+        self
+    }
+
+    pub fn add_accept(mut self, requirement: PaymentRequirements) -> Self {
+        self.accepts.push(requirement);
+        self
+    }
+
+    pub fn extensions(mut self, extensions: serde_json::Map<String, serde_json::Value>) -> Self {
+        self.extensions = extensions;
+        self
+    }
+
+    pub fn build(self) -> Result<PaymentRequired, crate::error::X402Error> {
+        if self.resource_url.is_empty() {
+            return Err(crate::error::X402Error::InvalidPaymentRequired {
+                reason: "resource url cannot be empty".to_string(),
+            });
+        }
+        if self.accepts.is_empty() {
+            return Err(crate::error::X402Error::InvalidPaymentRequired {
+                reason: "accepts cannot be empty".to_string(),
+            });
+        }
+        Ok(PaymentRequired {
+            x402_version: self.x402_version,
+            error: self.error,
+            resource: ResourceInfo {
+                url: self.resource_url,
+                description: self.description,
+                mime_type: self.mime_type,
+            },
+            accepts: self.accepts,
+            extensions: self.extensions,
+        })
+    }
+}
+
+impl Default for PaymentRequiredBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,6 +1123,86 @@ mod tests {
     }
 
     #[test]
+    fn builder_validates_correctly() {
+        let req = PaymentRequirementsBuilder::new()
+            .asset("CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA")
+            .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
+            .build();
+        assert!(req.is_ok());
+
+        let payment_req = PaymentRequiredBuilder::new()
+            .resource_url("https://example.com")
+            .add_accept(req.unwrap())
+            .build();
+        assert!(payment_req.is_ok());
+    }
+
+    #[test]
+    fn builder_rejects_invalid_amount() {
+        let res = PaymentRequirementsBuilder::new()
+            .asset("CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA")
+            .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
+            .amount("not-a-number")
+            .build();
+        assert!(matches!(res, Err(crate::error::X402Error::InvalidAmount { .. })));
+
+        let res2 = PaymentRequirementsBuilder::new()
+            .asset("CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA")
+            .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
+            .amount("-100")
+            .build();
+        assert!(matches!(res2, Err(crate::error::X402Error::InvalidAmount { .. })));
+    }
+
+    #[test]
+    fn builder_rejects_invalid_asset() {
+        let res = PaymentRequirementsBuilder::new()
+            .asset("BADASSET")
+            .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
+            .build();
+        assert!(matches!(res, Err(crate::error::X402Error::InvalidAsset { .. })));
+    }
+
+    #[test]
+    fn builder_rejects_invalid_pay_to() {
+        let res = PaymentRequirementsBuilder::new()
+            .asset("CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA")
+            .pay_to("BADPAYTO")
+            .build();
+        assert!(matches!(res, Err(crate::error::X402Error::InvalidPayTo { .. })));
+    }
+
+    #[test]
+    fn builder_rejects_unsupported_network() {
+        let res = PaymentRequirementsBuilder::new()
+            .asset("CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA")
+            .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
+            .network("stellar:unknown")
+            .build();
+        assert!(matches!(res, Err(crate::error::X402Error::UnsupportedNetwork { .. })));
+    }
+
+    #[test]
+    fn builder_rejects_invalid_scheme() {
+        let res = PaymentRequirementsBuilder::new()
+            .asset("CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA")
+            .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
+            .scheme("invalid")
+            .build();
+        assert!(matches!(res, Err(crate::error::X402Error::InvalidScheme { .. })));
+    }
+
+    #[test]
+    fn builder_rejects_invalid_timeout() {
+        let res = PaymentRequirementsBuilder::new()
+            .asset("CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA")
+            .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
+            .max_timeout_seconds(0)
+            .build();
+        assert!(matches!(res, Err(crate::error::X402Error::InvalidMaxTimeoutSeconds { .. })));
+    }
+
+    #[test]
     fn length_limits_count_utf8_bytes_not_characters() {
         // "é" is two UTF-8 bytes: 1025 of them exceed MAX_DESCRIPTION_LEN in
         // bytes while sitting well within it in characters. The byte count
@@ -930,6 +1223,77 @@ mod tests {
         );
     }
 
+    /// Loads a document the pinned reference x402 package generated
+    /// (`tests/golden_vectors/generate_x402.mjs`), checking which package and
+    /// version produced it.
+    fn reference_document(name: &str) -> serde_json::Value {
+        let path = format!(
+            "{}/../../tests/golden_vectors/fixtures/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let bytes = std::fs::read(path).expect("x402 golden fixture must exist");
+        let mut fixture: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("x402 golden fixture must be valid JSON");
+        assert_eq!(fixture["referencePackage"], "@x402/stellar");
+        assert!(fixture["referenceVersion"].is_string());
+        fixture["document"].take()
+    }
+
+    /// Deserializes a reference document into `T`, serializes it back, and
+    /// requires the result to be semantically equal (same keys and values;
+    /// key order is irrelevant). A renamed, dropped or wrongly optional field
+    /// shows up here as a difference.
+    fn assert_reference_round_trip<T>(name: &str) -> T
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let document = reference_document(name);
+        let typed: T = serde_json::from_value(document.clone())
+            .unwrap_or_else(|e| panic!("{name}: reference document does not deserialize: {e}"));
+        let reserialized = serde_json::to_value(&typed).expect("serialize");
+        assert_eq!(
+            reserialized, document,
+            "{name}: round trip through the Rust type changed the document"
+        );
+        typed
+    }
+
+    #[test]
+    fn x402_payment_required_golden_vector_round_trips() {
+        let value: PaymentRequired = assert_reference_round_trip("x402_payment_required.json");
+        assert_eq!(value.x402_version, 2);
+        assert_eq!(value.accepts.len(), 1);
+        assert!(value.accepts[0].extra.are_fees_sponsored);
+    }
+
+    #[test]
+    fn x402_payment_payload_golden_vector_round_trips() {
+        let value: PaymentPayload = assert_reference_round_trip("x402_payment_payload.json");
+        assert_eq!(value.x402_version, 2);
+        assert_eq!(value.accepted.scheme, "exact");
+    }
+
+    #[test]
+    fn x402_verify_request_golden_vector_round_trips() {
+        let value: VerifyRequest = assert_reference_round_trip("x402_verify_request.json");
+        assert_eq!(
+            value.payment_payload.accepted.pay_to,
+            value.payment_requirements.pay_to
+        );
+    }
+
+    #[test]
+    fn x402_settlement_response_golden_vector_round_trips() {
+        let value: SettlementResponse =
+            assert_reference_round_trip("x402_settlement_response.json");
+        assert!(value.success);
+    }
+
+    #[test]
+    fn x402_supported_response_golden_vector_round_trips() {
+        let value: SupportedResponse = assert_reference_round_trip("x402_supported_response.json");
+        assert_eq!(value.kinds.len(), 1);
+    }
     #[test]
     fn oversized_transaction_envelope_is_rejected_at_deserialization() {
         let accepted: serde_json::Value = serde_json::from_str(PAYMENT_REQUIREMENTS_JSON)

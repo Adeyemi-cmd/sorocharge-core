@@ -378,7 +378,7 @@ mod tests {
         let envelope = build_payment_transaction_envelope(&params, &signed).unwrap();
 
         let TransactionEnvelope::Tx(v1) = envelope else {
-            unreachable!("build_payment_transaction_envelope always returns a v1 envelope")
+            panic!("build_payment_transaction_envelope always returns a v1 envelope")
         };
         // Zero operations authorizes no transfer at all, let alone a
         // single bare SEP-41 `transfer(from, to, amount)`.
@@ -447,11 +447,11 @@ mod tests {
         let envelope = build_payment_transaction_envelope(&params, &signed).unwrap();
 
         let TransactionEnvelope::Tx(v1) = envelope else {
-            unreachable!()
+            panic!()
         };
         let mut operations: Vec<_> = v1.tx.operations.iter().cloned().collect();
         let OperationBody::InvokeHostFunction(op) = &mut operations[0].body else {
-            unreachable!()
+            panic!()
         };
         let mut auth: Vec<_> = op.auth.iter().cloned().collect();
         let root = auth[0].root_invocation.clone();
@@ -503,7 +503,7 @@ mod tests {
         let signed = sign_entry(unsigned, &good, "Test SDF Network ; September 2015").unwrap();
         let envelope = build_payment_transaction_envelope(&params, &signed).unwrap();
         let TransactionEnvelope::Tx(v1) = envelope else {
-            unreachable!("build_payment_transaction_envelope always returns a v1 envelope")
+            panic!("build_payment_transaction_envelope always returns a v1 envelope")
         };
 
         let failing = FailingSigner {
@@ -549,7 +549,7 @@ mod tests {
         let signed = sign_entry(unsigned, &good, "Test SDF Network ; September 2015").unwrap();
         let envelope = build_payment_transaction_envelope(&params, &signed).unwrap();
         let TransactionEnvelope::Tx(v1) = envelope else {
-            unreachable!("build_payment_transaction_envelope always returns a v1 envelope")
+            panic!("build_payment_transaction_envelope always returns a v1 envelope")
         };
 
         let contract_signer = ContractSigner {
