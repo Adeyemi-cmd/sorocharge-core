@@ -8,13 +8,35 @@
 use sorocharge_signer::{Address, ChargeParams, SignedEntry, Signer};
 use stellar_xdr::{
     AccountId, DecoratedSignature, HostFunction, Int128Parts, InvokeContractArgs,
-    InvokeHostFunctionOp, Memo, MuxedAccount, Operation, OperationBody, Preconditions, PublicKey,
-    ScAddress, ScSymbol, ScVal, SequenceNumber, Signature, SignatureHint,
-    SorobanAuthorizationEntry, SorobanCredentials, TimeBounds, TimePoint, Transaction,
-    TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, VecM,
+    InvokeHostFunctionOp, Limits, Memo, MuxedAccount, Operation, OperationBody, Preconditions,
+    PublicKey, ScAddress, ScSymbol, ScVal, SequenceNumber, Signature, SignatureHint,
+    SorobanAuthorizationEntry, SorobanCredentials, Transaction, TransactionEnvelope,
+    TransactionExt, TransactionV1Envelope, Uint256, VecM,
 };
 
 use crate::error::X402Error;
+use crate::types::MAX_TRANSACTION_LEN;
+
+/// Maximum XDR nesting depth accepted while decoding a client-supplied payment
+/// transaction envelope. A single SEP-41 transfer with one authorization entry
+/// needs far less than this; the limit exists so recursive XDR cannot exhaust
+/// the stack before any semantic check runs.
+pub const PAYMENT_TRANSACTION_XDR_MAX_DEPTH: u32 = 32;
+
+/// Maximum decoded XDR bytes accepted while decoding a client-supplied payment
+/// transaction envelope. It matches `MAX_TRANSACTION_LEN`, the base64 bound
+/// enforced at deserialization in `types.rs`.
+pub const PAYMENT_TRANSACTION_XDR_MAX_LEN: usize = MAX_TRANSACTION_LEN;
+
+/// Bounded `Limits` for decoding an untrusted base64 `TransactionEnvelope`.
+/// Shared by the facilitator and the fuzz target so the two cannot diverge.
+#[must_use]
+pub const fn payment_transaction_xdr_limits() -> Limits {
+    Limits {
+        depth: PAYMENT_TRANSACTION_XDR_MAX_DEPTH,
+        len: PAYMENT_TRANSACTION_XDR_MAX_LEN,
+    }
+}
 
 /// The all-zeros account, used as the placeholder transaction source when
 /// building the client-side payment transaction. The facilitator replaces

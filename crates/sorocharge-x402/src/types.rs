@@ -16,9 +16,9 @@
 //! fails decoding with an error naming the offending field and both
 //! lengths — it is never silently truncated. This is a defense-in-depth
 //! complement to the overall body-size cap, not a duplicate of it. The
-//! base64 `StellarPayload.transaction` envelope and `extensions` blobs are
-//! deliberately left to that overall cap: they are machine payloads with
-//! no meaningful small bound.
+//! base64 `StellarPayload.transaction` envelope carries its own explicit
+//! bound (`MAX_TRANSACTION_LEN`) because it is decoded before any signature
+//! check; `extensions` blobs are deliberately left to that overall cap.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -85,6 +85,14 @@ pub const MAX_AMOUNT_LEN: usize = 64;
 /// `M...` addresses are only a little longer; 128 leaves headroom for
 /// future strkey types without admitting free text.
 pub const MAX_STRKEY_LEN: usize = 128;
+
+/// Maximum UTF-8 byte length of the base64 `StellarPayload::transaction`
+/// envelope. A single-operation SEP-41 transfer envelope is a few kilobytes;
+/// 64 KiB of base64 is generous for one operation with an auth entry while
+/// stopping a client from sending an unbounded blob into the XDR decoder.
+/// The decoded XDR is separately checked against the same bound and a depth
+/// limit in `facilitator::validate`.
+pub const MAX_TRANSACTION_LEN: usize = 64 * 1024;
 
 /// Rejects `value` if it exceeds `max` bytes, naming the field and both
 /// lengths in the error so the receiver can tell which field broke the
@@ -189,6 +197,13 @@ where
     D: serde::Deserializer<'de>,
 {
     bounded_string(deserializer, "payTo", MAX_STRKEY_LEN)
+}
+
+fn deserialize_transaction<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_string(deserializer, "transaction", MAX_TRANSACTION_LEN)
 }
 
 /// The protected resource a `PaymentRequired`/`PaymentPayload` concerns.
@@ -357,6 +372,9 @@ pub struct PaymentRequired {
 /// signed authorization entries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StellarPayload {
+    /// Base64-encoded XDR `TransactionEnvelope`. Bounded by
+    /// `MAX_TRANSACTION_LEN` bytes at deserialization.
+    #[serde(deserialize_with = "deserialize_transaction")]
     pub transaction: String,
 }
 
@@ -910,5 +928,47 @@ mod tests {
             MAX_DESCRIPTION_LEN,
             MAX_DESCRIPTION_LEN + 2,
         );
+    }
+
+    #[test]
+    fn oversized_transaction_envelope_is_rejected_at_deserialization() {
+        let accepted: serde_json::Value = serde_json::from_str(PAYMENT_REQUIREMENTS_JSON)
+            .expect("the spec's own example must parse");
+        let transaction = "A".repeat(MAX_TRANSACTION_LEN + 1);
+        let json = serde_json::json!({
+            "x402Version": 2,
+            "accepted": accepted,
+            "payload": { "transaction": transaction },
+        })
+        .to_string();
+
+        let err = serde_json::from_str::<PaymentPayload>(&json)
+            .expect_err("an over-long transaction envelope must be rejected");
+        let msg = err.to_string();
+        let expected = format!(
+            "field `transaction` exceeds its maximum length of {MAX_TRANSACTION_LEN} bytes (got {} bytes)",
+            MAX_TRANSACTION_LEN + 1
+        );
+        assert!(
+            msg.contains(&expected),
+            "expected error containing {expected:?}, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn transaction_envelope_at_its_maximum_length_is_accepted() {
+        let accepted: serde_json::Value = serde_json::from_str(PAYMENT_REQUIREMENTS_JSON)
+            .expect("the spec's own example must parse");
+        let transaction = "A".repeat(MAX_TRANSACTION_LEN);
+        let json = serde_json::json!({
+            "x402Version": 2,
+            "accepted": accepted,
+            "payload": { "transaction": transaction },
+        })
+        .to_string();
+
+        let parsed: PaymentPayload =
+            serde_json::from_str(&json).expect("an at-limit transaction decodes");
+        assert_eq!(parsed.payload.transaction.len(), MAX_TRANSACTION_LEN);
     }
 }

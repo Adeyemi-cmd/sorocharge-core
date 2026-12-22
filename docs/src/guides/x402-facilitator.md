@@ -17,14 +17,48 @@ let facilitator = Facilitator::new(
     &facilitator_signer,                      // your fee-sponsoring key, impl Signer
     "Test SDF Network ; September 2015".to_string(),
     FacilitatorConfig::default(),
-);
+)?;
 ```
 
-`FacilitatorConfig` has two fields, both stroop amounts: `max_transaction_fee_stroops`
-(default `50_000`) is a safety ceiling on the settlement-time simulation-derived fee — a
-circuit breaker against fee-exhaustion attacks, not a protocol constant, since the spec
-doesn't mandate a specific number. `inclusion_buffer_stroops` (default `100`, the spec's
-required minimum) is added on top of the simulated resource fee.
+`new` fails with `UnsupportedNetwork` for any passphrase other than pubnet's or testnet's.
+
+To serve several networks from one facilitator, pass `(network, RPC, signer)` entries to
+`Facilitator::with_networks` using `NetworkConfig`. `verify` and `settle` route each
+request by `paymentRequirements.network` and reject unknown networks; `supported()` lists
+every configured network and signer. Duplicate networks return `DuplicateNetwork`.
+
+```rust
+use sorocharge_x402::{Facilitator, FacilitatorConfig, NetworkConfig};
+
+let facilitator = Facilitator::with_networks(
+    [
+        NetworkConfig {
+            network_passphrase: "Public Global Stellar Network ; September 2015".to_string(),
+            rpc: &pubnet_rpc,
+            signer: &pubnet_signer,
+        },
+        NetworkConfig {
+            network_passphrase: "Test SDF Network ; September 2015".to_string(),
+            rpc: &testnet_rpc,
+            signer: &testnet_signer,
+        },
+    ],
+    FacilitatorConfig::default(),
+)?;
+```
+
+Build one `Facilitator` and share it between requests: it holds the record of settled
+payments and the sequence counter. An instance created per request loses both.
+
+`FacilitatorConfig` has two stroop amounts and a timeout:
+`max_transaction_fee_stroops` (default `50_000`) is a safety ceiling on the
+settlement-time simulation-derived fee — a circuit breaker against fee-exhaustion
+attacks, not a protocol constant, since the spec doesn't mandate a specific number.
+`inclusion_buffer_stroops` (default `100`, the spec's required minimum) is added on top
+of the simulated resource fee. `rpc_timeout` (default 30 seconds) bounds each Stellar RPC
+call; a non-submission timeout returns `X402Error::RpcTimeout`, while a polling timeout
+after submission returns `X402Error::SettlementUnknown` because the transaction may still
+land.
 
 ## Verify, then settle
 
@@ -46,9 +80,36 @@ if !settlement.success {
 a prior `verify` call, and re-checks everything itself, per the spec's "`/settle` MUST
 perform full verification independently."
 
+## Repeated and concurrent settles
+
+You pay a fee for every submission, so `settle` submits each payment (identified by the
+authorization entry's payer and nonce) at most once. A repeat returns the original
+outcome, and a concurrent duplicate waits for the call already settling it. The same
+nonce with different terms is refused.
+
+This also means a repeated `settle` reports `success` for a payment that was settled
+earlier. If each payment should unlock a resource only once, track the returned
+`transaction` hash in your resource server.
+
+The default record is in memory. To deduplicate across processes or restarts, implement
+`SettlementStore` over shared storage:
+
+```rust
+let facilitator = facilitator.with_settlement_store(Arc::new(my_store));
+```
+
+Stellar accepts one pending transaction per source account, so a single account settles
+about one payment per ledger and further calls queue. Add funded channel accounts, used by
+nothing else, to settle that many more payments at once:
+
+```rust
+let facilitator = facilitator.with_channel_accounts([&channel_1 as &dyn Signer, &channel_2]);
+```
+
 ## What gets checked
 
-Both calls run, in order: protocol fields (`x402Version`, `scheme`, matching `network`),
+Both calls run, in order: protocol fields (`x402Version`, `scheme`, matching `network`,
+`extra.areFeesSponsored` being `true`),
 transaction structure (exactly one `invokeHostFunction`, a bare `transfer(from, to,
 amount)`, no sub-invocations), the credential type (legacy or `AddressV2` only — never
 `AddressWithDelegates`), the facilitator-safety checks (your own address can't appear as
@@ -67,6 +128,6 @@ signs it, submits via `sendTransaction`, and polls until `SUCCESS` or `FAILED`.
 let supported = facilitator.supported();
 ```
 
-Returns a `SupportedResponse` naming the `exact` scheme on whichever network you
-configured, and your own address as a signer — wire this to a `/supported` route if your
-resource servers (or anyone else) need to discover it.
+Returns a `SupportedResponse` naming the `exact` scheme on every network you configured,
+and your own signer addresses — wire this to a `/supported` route if your resource servers
+(or anyone else) need to discover it.

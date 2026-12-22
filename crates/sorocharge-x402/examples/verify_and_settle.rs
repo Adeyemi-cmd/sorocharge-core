@@ -204,7 +204,8 @@ async fn main() {
         &facilitator_signer,
         network_passphrase.to_string(),
         FacilitatorConfig::default(),
-    );
+    )
+    .expect("unsupported network passphrase");
 
     println!("Verifying ...");
     let verify_response = facilitator

@@ -149,7 +149,11 @@ fn payment_error_response(
     request: &ChargeRequest,
 ) -> Response {
     let challenge_id = fresh_challenge_id(state);
-    let expires = Utc::now() + ChronoDuration::minutes(5);
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+        .saturating_add(300);
     let response = match server.error_response(error, &challenge_id, REALM, request, expires) {
         Ok(response) => response,
         Err(error) => {

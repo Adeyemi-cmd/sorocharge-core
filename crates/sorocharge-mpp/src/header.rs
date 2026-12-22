@@ -141,13 +141,10 @@ fn escape_quoted_string(value: &str) -> Result<String, MppError> {
     // The crate emits the ASCII subset of RFC 9110 quoted-strings. Reject
     // controls and non-ASCII bytes rather than silently producing a header
     // that HTTP parsers may reinterpret.
-    // Check for control characters that cannot appear in a quoted-string.
-    // We scan the original value; any byte < 0x20 or == 0x7F is invalid.
     for byte in value.as_bytes() {
         if !(0x20..=0x7e).contains(byte) {
             return Err(MppError::InvalidChallenge {
                 reason: format!("unsupported character in quoted-string value: `{value}`"),
-                reason: format!("control character in quoted-string value: `{value}`"),
             });
         }
     }
@@ -221,7 +218,6 @@ pub(crate) fn find_payment_challenge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
     use serde::Deserialize;
 
     #[derive(Deserialize)]
@@ -343,6 +339,7 @@ mod tests {
         let fixture = fixture("mpp_receipt.json");
         assert_eq!(encoded, fixture.encoded);
     }
+    use proptest::prelude::*;
 
     /// Verbatim (line-folding joined, as an HTTP client would hand it to
     /// us) from `draft-httpauth-payment-01`'s "Example Challenge".
@@ -415,6 +412,27 @@ mod tests {
         assert!(err.contains("JSON decode failed"));
     }
 
+    #[test]
+    fn receipt_header_is_jcs_base64url_and_round_trips() {
+        let receipt = Receipt {
+            method: "stellar".to_string(),
+            reference: "a1b2c3".to_string(),
+            status: "success".to_string(),
+            timestamp: "2026-12-20T18:00:00Z".to_string(),
+            external_id: Some("order-42".to_string()),
+        };
+
+        let encoded = encode_receipt_header(&receipt).expect("encode receipt header");
+        let decoded_bytes = BASE64URL.decode(&encoded).expect("base64url");
+        assert_eq!(
+            decoded_bytes,
+            br#"{"externalId":"order-42","method":"stellar","reference":"a1b2c3","status":"success","timestamp":"2026-12-20T18:00:00Z"}"#
+        );
+        let decoded: Receipt =
+            decode_base64url_json(&encoded).expect("client receipt decoder accepts header");
+        assert_eq!(decoded, receipt);
+    }
+
     proptest! {
         #[test]
         fn challenge_header_round_trips_ascii_quoted_string_values(
@@ -442,24 +460,5 @@ mod tests {
     #[test]
     fn builder_rejects_non_ascii_quoted_string_values() {
         assert!(build_www_authenticate_header("réalm", "api.example", "request", None).is_err());
-    #[test]
-    fn receipt_header_is_jcs_base64url_and_round_trips() {
-        let receipt = Receipt {
-            method: "stellar".to_string(),
-            reference: "a1b2c3".to_string(),
-            status: "success".to_string(),
-            timestamp: "2026-12-20T18:00:00Z".to_string(),
-            external_id: Some("order-42".to_string()),
-        };
-
-        let encoded = encode_receipt_header(&receipt).expect("encode receipt header");
-        let decoded_bytes = BASE64URL.decode(&encoded).expect("base64url");
-        assert_eq!(
-            decoded_bytes,
-            br#"{"externalId":"order-42","method":"stellar","reference":"a1b2c3","status":"success","timestamp":"2026-12-20T18:00:00Z"}"#
-        );
-        let decoded: Receipt =
-            decode_base64url_json(&encoded).expect("client receipt decoder accepts header");
-        assert_eq!(decoded, receipt);
     }
 }

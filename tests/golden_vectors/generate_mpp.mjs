@@ -38,7 +38,8 @@ const pullCredentialWire = {
     type: "transaction",
     transaction: "AAAAAgAAAABfixture",
   },
-  source: "did:pkh:stellar:testnet:GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N",
+  source:
+    "did:pkh:stellar:testnet:GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N",
 };
 
 const pushCredentialWire = {
@@ -47,7 +48,8 @@ const pushCredentialWire = {
     type: "hash",
     hash: "a1b2c3d4e5f6789012345678901234567890123456789012345678901234abcd",
   },
-  source: "did:pkh:stellar:testnet:GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N",
+  source:
+    "did:pkh:stellar:testnet:GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N",
 };
 
 const pullCredential = `Payment ${Base64.fromString(

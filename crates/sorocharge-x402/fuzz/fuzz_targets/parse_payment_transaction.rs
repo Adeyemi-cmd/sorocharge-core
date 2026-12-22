@@ -16,12 +16,12 @@
 //! structural invariants.
 
 use libfuzzer_sys::fuzz_target;
-use sorocharge_x402::fuzzing::parse_payment_transaction;
-use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope};
+use sorocharge_x402::fuzzing::{parse_payment_transaction, payment_transaction_xdr_limits};
+use stellar_xdr::{ReadXdr, TransactionEnvelope};
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(envelope) = TransactionEnvelope::from_xdr(data, Limits::none()) else {
-        // Malformed input is expected and must stay an `Err`, not a panic.
+    let Ok(envelope) = TransactionEnvelope::from_xdr(data, payment_transaction_xdr_limits()) else {
+        // Malformed or over-limit input is expected and must stay an `Err`, not a panic.
         return;
     };
 

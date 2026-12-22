@@ -19,7 +19,6 @@ use sorocharge_signer::{
     Signer,
 };
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::RwLock;
 use stellar_xdr::{
     Hash as XdrHash, Limits, Preconditions, ReadXdr, ScAddress, SequenceNumber, SorobanCredentials,
     Transaction, TransactionEnvelope,
@@ -31,7 +30,6 @@ use crate::header::{build_www_authenticate_header, encode_base64url_jcs};
 use crate::network::caip2_for_passphrase;
 use crate::rpc::call_with_timeout;
 use crate::time::{format_rfc3339, now_unix_seconds, parse_rfc3339};
-use crate::tx::{parse_payment_transaction, rebuild_for_settlement, sign_transaction};
 use crate::tx::{
     parse_payment_transaction, parse_push_payment_transaction, rebuild_for_settlement,
     sign_transaction,
@@ -43,8 +41,6 @@ use crate::types::{
 
 const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
 const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// Fallback challenge validity when `expires` is absent, matching the
-/// spec's own DEFAULT_CHALLENGE_EXPIRY.
 
 /// Server configuration. The MPP spec (unlike x402's `exact` scheme on
 /// Stellar) does not mandate a specific default fee ceiling — it only says
@@ -74,7 +70,6 @@ const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 ///     hmac_key: None,
 ///     rpc_timeout: std::time::Duration::from_secs(10),
 ///     ..MppServerConfig::default()
-///     hmac_key: None,
 /// };
 /// assert_eq!(config.max_transaction_fee_stroops, 25_000);
 /// ```
@@ -93,18 +88,15 @@ const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 ///
 /// ```
 /// use sorocharge_mpp::MppServerConfig;
-/// use std::time::Duration;
 ///
 /// let config = MppServerConfig {
 ///     max_transaction_fee_stroops: 50_000,
 ///     inclusion_buffer_stroops: 100,
-///     rpc_timeout: Duration::from_secs(30),
 ///     rpc_timeout: std::time::Duration::from_secs(30),
 ///     hmac_key: Some(b"server-hmac-secret".to_vec()),
 /// };
 /// assert_eq!(
 ///     config.hmac_key.as_deref(),
-///     Some(&b"server-hmac-secret"[..])
 ///     Some(b"server-hmac-secret".as_slice())
 /// );
 /// ```
@@ -128,7 +120,6 @@ pub struct MppServerConfig {
 #[cfg(test)]
 mod issue_regression_tests {
     use super::*;
-    use chrono::Duration as ChronoDuration;
     use sorocharge_signer::{build_charge_entry, sign_entry, CredentialKind};
     use stellar_xdr::{
         FeeBumpTransaction, FeeBumpTransactionEnvelope, FeeBumpTransactionInnerTx, MuxedAccount,
@@ -226,7 +217,7 @@ mod issue_regression_tests {
         let expected = charge_request(false);
         let hash = "ab".repeat(32);
         let mut credential = credential_for(&expected, Payload::Hash { hash: hash.clone() });
-        credential.challenge.expires = Some((Utc::now() + ChronoDuration::minutes(1)).to_rfc3339());
+        credential.challenge.expires = Some(format_rfc3339(now_unix_seconds().saturating_add(60)));
         credential.source = Some(format!("did:pkh:stellar:testnet:{}", payer.address()));
         let server_signer = TestSigner::from_seed([0x22; 32]);
         let server = MppServer::new(
@@ -237,7 +228,7 @@ mod issue_regression_tests {
         );
 
         let result = server
-            .settle_credential(&credential, &expected, Utc::now(), false)
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
             .await;
 
         assert!(
@@ -334,7 +325,7 @@ mod issue_regression_tests {
             MppServerConfig::default(),
         );
         let request = charge_request(false);
-        let expiry = Utc::now() + ChronoDuration::minutes(5);
+        let expiry = now_unix_seconds().saturating_add(300);
 
         let verification = server
             .error_response(
@@ -395,6 +386,13 @@ fn legacy_credential_fields(credentials: &SorobanCredentials) -> Result<(Address
     }
 }
 
+/// No response arrived, so the transaction may or may not have been accepted.
+fn send_timed_out() -> MppError {
+    MppError::SettlementUnknown {
+        reason: "sendTransaction timed out; the transaction may have been submitted, but RPC returned no hash".to_string(),
+    }
+}
+
 fn is_bad_sequence_error(error: &stellar_rpc_client::Error) -> bool {
     let reason = match error {
         stellar_rpc_client::Error::TransactionSubmissionFailed(reason)
@@ -421,11 +419,9 @@ pub struct MppServer<'a> {
     /// `settle_push_mode` to verify the transaction's ledger close time
     /// is after the challenge was issued.
     challenge_issued_at: AtomicI64,
-    challenge_issued_at: std::sync::Mutex<Option<DateTime<Utc>>>,
-    challenge_issued_at: RwLock<Option<DateTime<Utc>>>,
 }
 
-type VerifiedCommon = (Option<DateTime<Utc>>, Address, i128, Address);
+type VerifiedCommon = (u64, Address, i128, Address);
 
 impl<'a> MppServer<'a> {
     /// `signer` is the server's own fee-paying key, used only for the
@@ -525,16 +521,17 @@ impl<'a> MppServer<'a> {
     ) -> Result<(), MppError> {
         if is_bad_sequence_error(error) {
             self.resync_server_sequence_locked(next).await?;
-            challenge_issued_at: std::sync::Mutex::new(None),
-            challenge_issued_at: RwLock::new(None),
         }
         Ok(())
     }
 
+    /// Signs `transaction` with the next reserved sequence number and submits
+    /// it, returning the hash to poll. The sequence lock is held only until
+    /// submission, so confirmations don't block other settlements.
     async fn submit_sponsored_transaction(
         &self,
         mut transaction: Transaction,
-    ) -> Result<stellar_rpc_client::GetTransactionResponse, MppError> {
+    ) -> Result<XdrHash, MppError> {
         let mut next = self.server_next_sequence.lock().await;
         let sequence = self.next_server_sequence(&mut next).await?;
         let next_sequence = sequence
@@ -544,37 +541,25 @@ impl<'a> MppServer<'a> {
         let network_id = network_id_hash(&self.network_passphrase);
         let envelope = sign_transaction(transaction, self.signer, network_id)?;
 
-        let hash = match tokio::time::timeout(
+        match tokio::time::timeout(
             self.config.rpc_timeout,
             self.rpc.send_transaction(&envelope),
         )
         .await
         {
-            Err(_) => {
-                return Err(MppError::RpcTimeout {
-                    method: "sendTransaction".to_string(),
-                });
-            }
+            Err(_) => Err(send_timed_out()),
             Ok(Err(error)) => {
-                let reason = error.to_string();
                 self.resync_after_submission_error(&error, &mut next)
                     .await?;
-                return Err(MppError::SettlementFailed { reason });
+                Err(MppError::SettlementUnknown {
+                    reason: error.to_string(),
+                })
             }
-            Ok(Ok(hash)) => hash,
-        };
-        *next = Some(next_sequence);
-        drop(next);
-
-        call_with_timeout(
-            self.config.rpc_timeout,
-            "getTransaction",
-            self.rpc.get_transaction_polling(&hash, None),
-            |e| MppError::SettlementFailed {
-                reason: e.to_string(),
-            },
-        )
-        .await
+            Ok(Ok(hash)) => {
+                *next = Some(next_sequence);
+                Ok(hash)
+            }
+        }
     }
 
     fn server_address(&self) -> Address {
@@ -731,27 +716,17 @@ impl<'a> MppServer<'a> {
         } else {
             id.to_string()
         };
-        Ok(build_www_authenticate_header(
-            &challenge_id,
-            realm,
-            &request_b64,
-            Some(&format_rfc3339(expires)),
-        )?)
         // Record the time the challenge was issued, for replay protection
         // in settle_push_mode (issue #430).
-        self.challenge_issued_at
-            .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
-        *self
-            .challenge_issued_at
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(chrono::Utc::now());
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(chrono::Utc::now());
+        self.challenge_issued_at.store(
+            i64::try_from(now_unix_seconds()).unwrap_or(i64::MAX),
+            Ordering::Relaxed,
+        );
         build_www_authenticate_header(
             &challenge_id,
             realm,
             &request_b64,
-            Some(&expires.to_rfc3339()),
+            Some(&format_rfc3339(expires)),
         )
     }
 
@@ -767,7 +742,7 @@ impl<'a> MppServer<'a> {
         new_challenge_id: &str,
         realm: &str,
         request: &ChargeRequest,
-        expires: DateTime<Utc>,
+        expires: u64,
     ) -> Result<MppErrorResponse, MppError> {
         let mapping = error.problem_mapping();
         let www_authenticate = if mapping.fresh_challenge {
@@ -907,18 +882,17 @@ impl<'a> MppServer<'a> {
         current_time: u64,
         already_consumed: bool,
     ) -> Result<SettlementOutcome, MppError> {
-    ) -> Result<Receipt, MppError> {
         self.verify_credential(credential, expected, current_time, already_consumed)
             .await?;
 
         match &credential.payload {
-            Payload::Hash { hash } => Ok(Receipt {
+            Payload::Hash { hash } => Ok(SettlementOutcome::Settled(Receipt {
                 method: "stellar".to_string(),
                 reference: hash.clone(),
                 status: "success".to_string(),
-                timestamp: Utc::now().to_rfc3339(),
+                timestamp: format_rfc3339(now_unix_seconds()),
                 external_id: expected.external_id.clone(),
-            }),
+            })),
             Payload::Transaction { transaction } => {
                 let (_, asset_contract, amount, recipient) =
                     self.verify_common(credential, expected, current_time)?;
@@ -936,34 +910,33 @@ impl<'a> MppServer<'a> {
         }
     }
 
+    /// Parses the echoed expiry and rejects a challenge that is past it. This
+    /// server always issues `expires`, so a credential that dropped it is
+    /// rejected rather than given a fresh default (issue #428).
     fn challenge_expires(
         &self,
         credential: &Credential,
-        current_time: DateTime<Utc>,
-    ) -> Result<Option<DateTime<Utc>>, MppError> {
-        match credential.challenge.expires.as_deref() {
-            None => Ok(Some(
-                current_time + chrono::Duration::seconds(DEFAULT_CHALLENGE_EXPIRY_SECONDS as i64),
-            )),
-            Some(value) => {
-                let expires_at = DateTime::parse_from_rfc3339(value)
-                    .map_err(|error| MppError::MalformedExpires {
-                        reason: format!("invalid expires value: {error}"),
-                    })?
-                    .with_timezone(&Utc);
-                if current_time > expires_at {
-                    return Err(MppError::ChallengeExpired);
-                }
-                Ok(Some(expires_at))
-            }
+        current_time: u64,
+    ) -> Result<u64, MppError> {
+        let value = credential
+            .challenge
+            .expires
+            .as_deref()
+            .ok_or(MppError::ChallengeExpiresMismatch)?;
+        let expires_at = parse_rfc3339(value).ok_or_else(|| MppError::MalformedExpires {
+            reason: format!("invalid expires value: {value:?}"),
+        })?;
+        if current_time > expires_at {
+            return Err(MppError::ChallengeExpired);
         }
+        Ok(expires_at)
     }
 
     fn verify_common(
         &self,
         credential: &Credential,
         expected: &ChargeRequest,
-        current_time: DateTime<Utc>,
+        current_time: u64,
     ) -> Result<VerifiedCommon, MppError> {
         if credential.challenge.method != "stellar" {
             return Err(MppError::UnsupportedMethod {
@@ -1007,28 +980,6 @@ impl<'a> MppServer<'a> {
                 return Err(MppError::ChallengeRealmMismatch);
             }
         }
-        let expires_at = credential
-            .challenge
-            .expires
-            .as_deref()
-            .ok_or(MppError::ChallengeExpiresMismatch)
-            .and_then(|value| {
-                parse_rfc3339(value).ok_or_else(|| MppError::MalformedExpires {
-                    reason: format!("invalid expires value: {value:?}"),
-                })
-            })?;
-        if current_time > expires_at {
-            .map(|value| {
-                DateTime::parse_from_rfc3339(value)
-                    .map(|expires| expires.with_timezone(&Utc))
-                    .map_err(|error| MppError::MalformedExpires {
-                        reason: error.to_string(),
-                    })
-            })
-            .transpose()?;
-        if expires_at.is_some_and(|expires| current_time > expires) {
-            return Err(MppError::ChallengeExpired);
-        }
         let expires_at = self.challenge_expires(credential, current_time)?;
         let (asset_contract, amount, recipient) = self.validate_charge_request(expected)?;
         Ok((expires_at, asset_contract, amount, recipient))
@@ -1043,7 +994,7 @@ impl<'a> MppServer<'a> {
         &self,
         credential: &Credential,
         expected: &ChargeRequest,
-        current_time: DateTime<Utc>,
+        current_time: u64,
         already_consumed: bool,
     ) -> Result<(), MppError> {
         let (expires_at, asset_contract, amount, recipient) =
@@ -1061,7 +1012,6 @@ impl<'a> MppServer<'a> {
                     recipient,
                 )
                 .await
-                .map(SettlementOutcome::Settled),
                 .map(|_| ()),
             Payload::Transaction { transaction } => {
                 self.verify_pull_mode(
@@ -1081,7 +1031,7 @@ impl<'a> MppServer<'a> {
         &self,
         transaction_b64: &str,
         expected: &ChargeRequest,
-        expires_at: Option<DateTime<Utc>>,
+        expires_at: u64,
         asset_contract: Address,
         amount: i128,
         recipient: Address,
@@ -1133,9 +1083,7 @@ impl<'a> MppServer<'a> {
         .await?
         .sequence;
         let (credential_address, _) = legacy_credential_fields(&auth_entry.credentials)?;
-        let seconds_until_expiry = expires_at
-            .map(|e| (e - Utc::now()).num_seconds().max(0) as u64)
-            .unwrap_or(DEFAULT_CHALLENGE_EXPIRY_SECONDS);
+        let seconds_until_expiry = expires_at.saturating_sub(now_unix_seconds()).max(1);
         let ledger_timeout = seconds_until_expiry.div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS);
         let valid_until_ledger =
             current_ledger.saturating_add(u32::try_from(ledger_timeout).unwrap_or(u32::MAX));
@@ -1168,25 +1116,8 @@ impl<'a> MppServer<'a> {
                         .to_string(),
                 });
             }
-        }
-        let expires_at = credential
-            .challenge
-            .expires
-            .as_deref()
-            .map(|expires| {
-                DateTime::parse_from_rfc3339(expires)
-                    .map(|parsed| parsed.with_timezone(&Utc))
-                    .map_err(|error| MppError::MalformedExpires {
-                        reason: format!("invalid expires value {expires:?}: {error}"),
-                    })
-            })
-            .transpose()?;
-        if expires_at.is_some_and(|expires_at| current_time > expires_at) {
-            return Err(MppError::ChallengeExpired);
         } else if let Preconditions::Time(bounds) = &tx.cond {
-            let max_allowed = expires_at
-                .map(|e| u64::try_from(e.timestamp()).unwrap_or(0))
-                .unwrap_or(DEFAULT_CHALLENGE_EXPIRY_SECONDS);
+            let max_allowed = expires_at;
             if bounds.max_time.0 > max_allowed {
                 return Err(MppError::VerificationFailed {
                     reason: "timeBounds.maxTime exceeds the challenge expiry".to_string(),
@@ -1223,29 +1154,6 @@ impl<'a> MppServer<'a> {
             reason: e.to_string(),
         })?;
 
-        match &credential.payload {
-            Payload::Hash { hash } => {
-                self.settle_push_mode(
-                    hash,
-                    expected,
-                    already_consumed,
-                    credential,
-                    asset_contract,
-                    amount,
-                    recipient,
-                )
-                .await
-            }
-            Payload::Transaction { transaction } => {
-                self.settle_pull_mode(
-                    transaction,
-                    expected,
-                    expires_at,
-                    asset_contract,
-                    amount,
-                    recipient,
-                )
-                .await
         if expected.method_details.fee_payer {
             let fee = i64::try_from(simulation.min_resource_fee)
                 .unwrap_or(i64::MAX)
@@ -1272,7 +1180,6 @@ impl<'a> MppServer<'a> {
         asset_contract: Address,
         amount: i128,
         recipient: Address,
-        _current_time: DateTime<Utc>,
     ) -> Result<Receipt, MppError> {
         if expected.method_details.fee_payer {
             return Err(MppError::PushModeForbidsFeePayer);
@@ -1335,7 +1242,6 @@ impl<'a> MppServer<'a> {
             let source_parts: Vec<&str> = source.split(':').collect();
             let source_address = if source_parts.len() >= 5 {
                 // take the last part after did:pkh:stellar:{network}:
-                &source_parts[source_parts.len() - 1]
                 source_parts[source_parts.len() - 1]
             } else {
                 source.as_str()
@@ -1350,24 +1256,14 @@ impl<'a> MppServer<'a> {
             }
         }
 
-        // Issue #430: replay protection — reject transactions whose ledger
-        // close time is before the challenge was issued.
+        // Issue #430: replay protection — reject transactions created before
+        // the challenge was issued.
         let issued_at = self.challenge_issued_at.load(Ordering::Relaxed);
         if let (Some(created_at), true) = (response.created_at, issued_at != 0) {
             if created_at < issued_at {
                 return Err(MppError::VerificationFailed {
                     reason: format!(
                         "transaction creation time ({created_at}) is before challenge was issued ({issued_at})"
-        let issued_at = *self
-            .challenge_issued_at
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let (Some(issued_at), Some(created_at)) = (issued_at, response.created_at) {
-            if created_at < issued_at.timestamp() {
-                return Err(MppError::VerificationFailed {
-                    reason: format!(
-                        "transaction creation time ({created_at}) is before challenge was issued ({})",
-                        issued_at.timestamp()
                     ),
                 });
             }
@@ -1444,9 +1340,8 @@ impl<'a> MppServer<'a> {
 
         // The spec: the auth entry expiration MUST NOT exceed
         // currentLedger + ceil((expires-now) / DEFAULT_LEDGER_CLOSE_TIME).
-        // When the challenge omits `expires`, clients default to
-        // DEFAULT_CHALLENGE_EXPIRY (5 minutes); the server caps against
-        // that same default rather than skipping the check. This cap is
+        // `challenge_expires` already rejected a credential without `expires`,
+        // so there is always a real expiry to cap against. This cap is
         // what verify_entry's ExpirationExceedsAllowance check enforces
         // against expected.valid_until_ledger, so it has to be the real
         // value, not a placeholder.
@@ -1532,7 +1427,7 @@ impl<'a> MppServer<'a> {
             reason: e.to_string(),
         })?;
 
-        let envelope_to_submit = if sponsored {
+        let transaction_hash = if sponsored {
             let ScAddress::Account(server_account_id) = self.server_address() else {
                 return Err(MppError::XdrEncodingFailed {
                     reason: "server signer must be an Ed25519 account".to_string(),
@@ -1571,9 +1466,8 @@ impl<'a> MppServer<'a> {
                 .as_secs()
                 .saturating_add(u64::from(self.config.rpc_timeout.subsec_nanos() > 0))
                 .max(1);
-            let max_time = u64::try_from(Utc::now().timestamp())
-                .ok()
-                .and_then(|now| now.checked_add(timeout_seconds))
+            let max_time = now_unix_seconds()
+                .checked_add(timeout_seconds)
                 .ok_or_else(|| MppError::VerificationFailed {
                     reason: "settlement time bound exceeds the supported timestamp range"
                         .to_string(),
@@ -1587,32 +1481,24 @@ impl<'a> MppServer<'a> {
                 max_time,
             );
             self.submit_sponsored_transaction(rebuilt).await?
-            let network_id = network_id_hash(&self.network_passphrase);
-            sign_transaction(rebuilt, self.signer, network_id)?
         } else {
-            envelope
-        };
-
-        let transaction_hash = match call_with_timeout(
-            self.config.rpc_timeout,
-            "sendTransaction",
-            self.rpc.send_transaction(&envelope_to_submit),
-            |e| MppError::SettlementUnknown {
-                reason: e.to_string(),
-            },
-        )
-        .await
-        {
-            Ok(hash) => hex_encode_32(hash.0),
-            Err(MppError::RpcTimeout { method }) if method == "sendTransaction" => {
-                return Err(MppError::SettlementUnknown {
-                    reason: "sendTransaction timed out; the transaction may have been submitted, but RPC returned no hash".to_string(),
-                });
+            match tokio::time::timeout(
+                self.config.rpc_timeout,
+                self.rpc.send_transaction(&envelope),
+            )
+            .await
+            {
+                Err(_) => return Err(send_timed_out()),
+                Ok(Err(error)) => {
+                    return Err(MppError::SettlementUnknown {
+                        reason: error.to_string(),
+                    });
+                }
+                Ok(Ok(hash)) => hash,
             }
-            Err(error) => return Err(error),
         };
         let pending = PendingSettlement {
-            transaction_hash,
+            transaction_hash: hex_encode_32(transaction_hash.0),
             external_id: expected.external_id.clone(),
         };
         self.wait_for_settlement(pending).await
@@ -1665,13 +1551,6 @@ impl<'a> MppServer<'a> {
         }
     }
 
-        Ok(Receipt {
-            method: "stellar".to_string(),
-            reference: response.tx_hash.unwrap_or_default(),
-            status: "success".to_string(),
-            timestamp: format_rfc3339(now_unix_seconds()),
-            external_id: expected.external_id.clone(),
-        })
     async fn query_settlement_status(
         &self,
         pending: &PendingSettlement,
@@ -1699,7 +1578,7 @@ impl<'a> MppServer<'a> {
                 method: "stellar".to_string(),
                 reference: pending.transaction_hash.clone(),
                 status: "success".to_string(),
-                timestamp: Utc::now().to_rfc3339(),
+                timestamp: format_rfc3339(now_unix_seconds()),
                 external_id: pending.external_id.clone(),
             })),
             "FAILED" => Ok(SettlementStatus::Failed {
@@ -1711,31 +1590,6 @@ impl<'a> MppServer<'a> {
     }
 }
 
-/// Compute an HMAC-SHA256 over the challenge parameters to derive a
-/// bound challenge ID. The input components are concatenated as
-/// `request_b64|realm|network|intent` with `|` separators, then
-/// HMAC-SHA256 is applied using the server key. The output is
-/// base64url-encoded (no padding) for use as the `id` parameter in
-/// the `WWW-Authenticate: Payment` header.
-///
-/// # Security
-///
-/// This function is the core of the challenge-binding mechanism (issue #429).
-/// The HMAC binds the challenge parameters to the server key, so that
-/// `settle_credential` can recompute and verify the ID without server-side
-/// state. Key rotation is supported: `settle_credential` accepts a valid
-/// HMAC under any of the configured keys.
-fn hmac_binding(key: &[u8], request_b64: &str, realm: &str, network: &str, intent: &str) -> String {
-    // HMAC-SHA256 RFC 2203: iteration over padded key and message.
-    // The message is split into blocks (64-byte for SHA256), but for
-    // typical challenge sizes (a few hundred bytes), a single block
-    // suffices. We use the full algorithm here for correctness.
-    fn block_pad(key: &[u8], opad_byte: u8) -> Vec<u8> {
-        let mut padded = vec![opad_byte; 64];
-        let len = key.len().min(64);
-        for i in 0..len {
-            padded[i] ^= key[i];
-        }
 /// Compute an HMAC-SHA256 over the challenge parameters to derive a
 /// bound challenge ID. The input components are concatenated as
 /// `request_b64|realm|network|intent` with `|` separators, then
@@ -1779,7 +1633,6 @@ fn hmac_binding(key: &[u8], request_b64: &str, realm: &str, network: &str, inten
     // Outer hash: SHA256(opad || inner_hash)
     let mut hasher2 = Sha256::new();
     hasher2.update(&opad);
-    hasher2.update(&inner_hash);
     hasher2.update(inner_hash);
     let outer_hash = hasher2.finalize();
 
@@ -1798,12 +1651,6 @@ fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn hex_encode_32(bytes: [u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(64);
-    for byte in bytes {
-        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
 /// Trait for atomic check-and-insert of transaction hashes, replacing the
 /// previous `already_consumed: bool` pattern that was subject to
 /// check-then-act races under concurrency.
@@ -1843,6 +1690,15 @@ impl ConsumedHashStore for InMemoryConsumedHashStore {
         }
         set.insert(hash_hex.to_string());
         true
+    }
+}
+
+fn hex_encode_32(bytes: [u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(64);
+    for byte in bytes {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     encoded
 }
@@ -1923,7 +1779,7 @@ mod tests {
             "id",
             "realm",
             &request,
-            Utc::now() + ChronoDuration::minutes(5),
+            now_unix_seconds().saturating_add(300),
         );
         assert!(matches!(result, Err(MppError::UnsupportedNetwork { .. })));
     }
@@ -1944,7 +1800,7 @@ mod tests {
             "id",
             "realm",
             &request,
-            Utc::now() + ChronoDuration::minutes(5),
+            now_unix_seconds().saturating_add(300),
         );
         assert!(matches!(
             result,
@@ -1969,7 +1825,7 @@ mod tests {
             "id",
             "realm",
             &request,
-            Utc::now() + ChronoDuration::minutes(5),
+            now_unix_seconds().saturating_add(300),
         );
         assert!(matches!(
             result,
@@ -1998,10 +1854,10 @@ mod tests {
         );
 
         let verify = server
-            .verify_credential(&credential, &expected, Utc::now(), true)
+            .verify_credential(&credential, &expected, now_unix_seconds(), true)
             .await;
         let settle = server
-            .settle_credential(&credential, &expected, Utc::now(), true)
+            .settle_credential(&credential, &expected, now_unix_seconds(), true)
             .await;
         assert!(matches!(verify, Err(MppError::HashAlreadyConsumed)));
         assert!(matches!(settle, Err(MppError::HashAlreadyConsumed)));
@@ -2079,7 +1935,7 @@ mod tests {
     async fn concurrent_sponsored_settles_reserve_distinct_sequences_and_submit_time_bounds() {
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
         rpc.set_send_transaction_status("PENDING");
-        rpc.set_get_transaction(MockGetTransaction::Success);
+        rpc.set_get_transaction(MockGetTransaction::Confirmed);
         let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
         let server_signer = TestSigner::from_seed([0x22; 32]);
         let payer = TestSigner::from_seed([0x33; 32]);
@@ -2102,11 +1958,11 @@ mod tests {
             NETWORK_PASSPHRASE.to_string(),
             config,
         ));
-        let started_at = Utc::now().timestamp() as u64;
+        let started_at = now_unix_seconds();
 
         let (first, second) = tokio::join!(
-            server.settle_credential(&credential, &expected, Utc::now(), false),
-            server.settle_credential(&credential, &expected, Utc::now(), false),
+            server.settle_credential(&credential, &expected, now_unix_seconds(), false),
+            server.settle_credential(&credential, &expected, now_unix_seconds(), false),
         );
         assert!(first.is_ok(), "first settlement failed: {first:?}");
         assert!(second.is_ok(), "second settlement failed: {second:?}");
@@ -2129,7 +1985,7 @@ mod tests {
         }
         sequences.sort_unstable();
         assert_eq!(sequences, vec![ACCOUNT_SEQ_NUM + 1, ACCOUNT_SEQ_NUM + 2]);
-        let finished_at = Utc::now().timestamp() as u64;
+        let finished_at = now_unix_seconds();
         for max_time in bounds {
             assert!(
                 (started_at + 5..=finished_at + 5).contains(&max_time),

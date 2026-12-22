@@ -41,6 +41,15 @@ pub enum X402Error {
     /// non-transient configuration failure: retrying the same call will not
     /// succeed, whereas a failed request may.
     HttpClientBuildFailed { reason: String },
+    /// A caller-supplied request header name or value could not be encoded
+    /// as an HTTP header. Returned by `PaymentRequestBuilder::header` before
+    /// any request is sent.
+    InvalidRequestHeader { reason: String },
+    /// A request body was supplied as a stream rather than a buffered byte
+    /// slice. The x402 flow must replay the exact same body on the paid
+    /// retry, so a one-shot streaming body is refused before any request is
+    /// sent. Buffer the bytes first (for example with `PaymentRequestBuilder::body`).
+    StreamingBodyNotSupported,
     /// The initial, unpaid request to the resource responded with neither
     /// `402` (payment required) nor `200` (already paid / free), which this
     /// client does not know how to continue from. No payment credential has
@@ -71,6 +80,12 @@ pub enum X402Error {
     },
     /// A `402` response carried no `PAYMENT-REQUIRED` header.
     MissingPaymentRequiredHeader,
+    /// The server's `PAYMENT-RESPONSE` header was present on a successful
+    /// response but could not be decoded as base64-encoded
+    /// `SettlementResponse` JSON. Returned inside
+    /// [`PaymentResponse::settlement`](crate::PaymentResponse::settlement)
+    /// while the HTTP response itself (and its body) remains available.
+    InvalidPaymentResponse { reason: String },
     /// The server's payment terms in the `PAYMENT-REQUIRED` header were
     /// malformed. Specifically, one of:
     ///
@@ -230,11 +245,20 @@ pub enum X402Error {
     /// `settle`. Each wraps a failed RPC call, matching this description.
     /// Note that a failed `sendTransaction` or `getTransaction` poll is not
     /// reported here: once verification has passed, `settle` reports those
-    /// as [`X402Error::SettlementFailed`] instead. Per this enum's
-    /// top-level doc, this variant never escapes `Facilitator::verify` or
-    /// `Facilitator::settle` as an `Err` — both surface it as a `false`/
-    /// `error_reason` wire response instead.
+    /// as [`X402Error::SettlementFailed`] instead, except a timeout, which is
+    /// reported as [`X402Error::SettlementUnknown`] because the transaction
+    /// may still have landed.
     RpcFailed { reason: String },
+    /// A Stellar RPC call exceeded the facilitator's configured per-call
+    /// timeout (`FacilitatorConfig::rpc_timeout`). `method` names the RPC
+    /// method whose deadline elapsed (`getLatestLedger`, `getAccount`, or
+    /// `simulateTransaction`).
+    ///
+    /// Distinct from [`X402Error::RpcFailed`], which is an RPC call that
+    /// returned an error before its deadline. A `sendTransaction` polling
+    /// timeout does not mean the transaction failed and is reported as
+    /// [`X402Error::SettlementUnknown`] instead.
+    RpcTimeout { method: String },
     /// The settlement-time simulation-derived fee exceeded the configured
     /// safety ceiling.
     ///
@@ -250,18 +274,50 @@ pub enum X402Error {
     },
     /// Verification succeeded but on-chain settlement failed.
     ///
-    /// Return site: `settle` in `facilitator.rs`, when submission via
-    /// `sendTransaction` and polling via `getTransaction` fails outright
-    /// (not merely resolves to a non-`SUCCESS` status) after every
-    /// verification check has passed. A transaction that is submitted but
-    /// ends in a status other than `SUCCESS` does not return this variant:
-    /// `settle` reports that case with a `SettlementResponse` whose
-    /// `success` is `false` and whose `error_reason` carries that status
-    /// directly, per the x402 `/settle` response shape. Per this enum's
-    /// top-level doc, this variant never escapes `settle` as an `Err`
-    /// either — both cases converge on the same `Ok(SettlementResponse)`
-    /// shape, just with different `error_reason` text.
+    /// Audited: the only return site is `settle` in `facilitator.rs`, when
+    /// `sendTransaction` or polling `getTransaction` returns an error after
+    /// every verification check has passed, or when a duplicate call gives up
+    /// waiting for the original. The transaction may still land: repeating
+    /// `settle` with the same request looks it up without submitting again.
+    /// A transaction that is submitted but ends in a status other than
+    /// `SUCCESS` does not return this variant: `settle` returns `Ok` with a
+    /// `SettlementResponse` whose `success` is `false` and whose
+    /// `error_reason` carries that status, per the x402 `/settle` response
+    /// shape.
     SettlementFailed { reason: String },
+    /// The transaction was submitted (or may have been submitted) but the
+    /// facilitator timed out waiting for `sendTransaction` / confirmation.
+    ///
+    /// Unlike [`X402Error::SettlementFailed`], this does **not** mean the
+    /// settlement failed: the transaction may already be in flight and can
+    /// still settle on-chain. Callers must not blindly re-sign and resend;
+    /// reconcile the transaction before retrying.
+    SettlementUnknown { reason: String },
+    /// `extra.areFeesSponsored` was `false`. The `exact` scheme on Stellar
+    /// defines only the facilitator-sponsored flow, so there is no transaction
+    /// shape either side could use without contradicting the flag.
+    ///
+    /// Returned by the client when every `accepts[]` entry it could otherwise
+    /// pay is unsponsored (nothing has been signed), and by the facilitator's
+    /// request validation when either the payment requirements or the payload's
+    /// `accepted` terms are.
+    UnsponsoredFeesUnsupported,
+    /// The [`SettlementStore`](crate::SettlementStore) could not be read or
+    /// written, or held an invalid record. Nothing is submitted without a
+    /// recorded claim, so a payment not yet broadcast stays that way.
+    SettlementStoreFailed { reason: String },
+    /// The `resource.url` in a `402` challenge does not name the URL the
+    /// client actually requested, after normalising scheme, host, and path
+    /// (see `X402Client`). The client refuses to sign: paying would authorize
+    /// a transfer for a resource it did not ask for.
+    ResourceUrlMismatch { requested: String, offered: String },
+    /// Two entries passed to [`Facilitator::with_networks`](crate::Facilitator::with_networks)
+    /// resolved to the same CAIP-2 network identifier. Routing by network
+    /// would be ambiguous, so the facilitator refuses to construct.
+    DuplicateNetwork { network: String },
+    /// [`Facilitator::with_networks`](crate::Facilitator::with_networks) was
+    /// given no networks. A facilitator must serve at least one.
+    NoNetworksConfigured,
 }
 
 impl fmt::Display for X402Error {
@@ -271,6 +327,13 @@ impl fmt::Display for X402Error {
             Self::HttpClientBuildFailed { reason } => {
                 write!(f, "failed to build HTTP client: {reason}")
             }
+            Self::InvalidRequestHeader { reason } => {
+                write!(f, "invalid request header: {reason}")
+            }
+            Self::StreamingBodyNotSupported => write!(
+                f,
+                "streaming request bodies are not supported: buffer the body so it can be replayed on the paid retry"
+            ),
             Self::UnexpectedStatus { status } => {
                 write!(f, "unexpected HTTP status {status} (expected 402 or 200)")
             }
@@ -293,6 +356,9 @@ impl fmt::Display for X402Error {
             }
             Self::MissingPaymentRequiredHeader => {
                 write!(f, "402 response is missing the PAYMENT-REQUIRED header")
+            }
+            Self::InvalidPaymentResponse { reason } => {
+                write!(f, "invalid PAYMENT-RESPONSE header: {reason}")
             }
             Self::InvalidPaymentRequired { reason } => {
                 write!(f, "invalid PAYMENT-REQUIRED header: {reason}")
@@ -332,6 +398,9 @@ impl fmt::Display for X402Error {
                 "facilitator's own address appears where the safety checks forbid it"
             ),
             Self::RpcFailed { reason } => write!(f, "Stellar RPC call failed: {reason}"),
+            Self::RpcTimeout { method } => {
+                write!(f, "Stellar RPC call {method} timed out")
+            }
             Self::FeeExceedsCeiling {
                 fee_stroops,
                 ceiling_stroops,
@@ -340,6 +409,31 @@ impl fmt::Display for X402Error {
                 "settlement fee {fee_stroops} stroops exceeds ceiling {ceiling_stroops} stroops"
             ),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
+            Self::SettlementUnknown { reason } => {
+                write!(f, "settlement outcome unknown: {reason}")
+            }
+            Self::UnsponsoredFeesUnsupported => write!(
+                f,
+                "extra.areFeesSponsored is false, but the exact scheme on Stellar only defines \
+                 facilitator-sponsored fees"
+            ),
+            Self::SettlementStoreFailed { reason } => {
+                write!(f, "settlement store failed: {reason}")
+            }
+            Self::ResourceUrlMismatch { requested, offered } => write!(
+                f,
+                "the 402 PAYMENT-REQUIRED resource url {offered:?} does not match the \
+                 requested url {requested:?}"
+            ),
+            Self::DuplicateNetwork { network } => {
+                write!(f, "network {network} is configured more than once")
+            }
+            Self::NoNetworksConfigured => {
+                write!(
+                    f,
+                    "a facilitator must be configured with at least one network"
+                )
+            }
         }
     }
 }

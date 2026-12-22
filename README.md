@@ -127,7 +127,7 @@ let facilitator = Facilitator::new(
     &facilitator_signer,                              // the fee-sponsoring key
     "Test SDF Network ; September 2015".to_string(),
     FacilitatorConfig::default(),
-);
+)?;
 
 let verify_response = facilitator.verify(&verify_request).await?;
 if verify_response.is_valid {
@@ -203,8 +203,14 @@ application already runs. See
   works on-chain.
 - `sorocharge-x402`'s client defaults to the legacy (non-V2) credential
   type for the broadest facilitator compatibility, even though the spec
-  permits `AddressV2` too. `sorocharge-mpp` always uses the legacy
-  credential type — `draft-stellar-charge-00` permits nothing else.
+  permits `AddressV2` too; opt in with `X402Client::with_credential_kind`.
+  It also checks that a `402` names the requested resource URL before
+  signing, and `get_with_known_requirements` can skip the unpaid probe.
+  `sorocharge-mpp` always uses the legacy credential type —
+  `draft-stellar-charge-00` permits nothing else.
+- `Facilitator::with_networks` lets one x402 facilitator serve several
+  networks; `verify`/`settle` route by `paymentRequirements.network` and
+  `supported()` lists every configured network.
 - Neither protocol crate ever emits a delegated-signer
   (`AddressWithDelegates`) credential: x402's `exact` scheme on Stellar
   explicitly forbids it, and MPP's spec doesn't mention it at all.
