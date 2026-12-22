@@ -61,6 +61,8 @@ cargo run --example resource_server_x402 -p sorocharge-x402
 # shell 2
 export SOROCHARGE_TESTNET_SECRET_KEY=S...     # a different, funded account
 export SOROCHARGE_X402_RESOURCE_URL=http://127.0.0.1:8402/resource
+export SOROCHARGE_TESTNET_ASSET_CONTRACT=CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+export SOROCHARGE_X402_MAX_AMOUNT=1000000     # the client's spending limit per request
 cargo run --example sign_x402_payment -p sorocharge-x402
 ```
 

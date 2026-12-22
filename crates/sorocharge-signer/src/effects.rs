@@ -206,15 +206,16 @@ pub fn verify_transfer_effects(
         effects.push(effect);
     }
 
-    if effects.is_empty() {
-        return Err(SorochargeError::ExpectedTransferMissing);
-    }
-    if effects.len() > 1 {
-        return Err(SorochargeError::UnexpectedBalanceChange {
-            reason: format!("{} balance events, expected exactly one", effects.len()),
-        });
-    }
-    let matches_expected = match &effects[0] {
+    let only = match effects.as_slice() {
+        [] => return Err(SorochargeError::ExpectedTransferMissing),
+        [only] => only,
+        more => {
+            return Err(SorochargeError::UnexpectedBalanceChange {
+                reason: format!("{} balance events, expected exactly one", more.len()),
+            })
+        }
+    };
+    let matches_expected = match only {
         BalanceEffect::Transfer {
             from,
             to,

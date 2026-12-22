@@ -16,10 +16,13 @@ pub use client::{
     PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER,
 };
 pub use error::X402Error;
+// The payer-side spending policy is shared with the MPP client, so it lives in
+// sorocharge-signer; re-exported so x402 callers need no direct dependency.
 pub use facilitator::{Facilitator, FacilitatorConfig, NetworkConfig, DEFAULT_RPC_TIMEOUT};
 pub use settlement::{
     InMemorySettlementStore, SettlementKey, SettlementRecord, SettlementState, SettlementStore,
 };
+pub use sorocharge_signer::{PolicyViolation, SpendingPolicy};
 pub use types::{
     PaymentPayload, PaymentRequired, PaymentRequirements, ResourceInfo, SettleRequest,
     SettlementResponse, StellarExtra, StellarPayload, SupportedKind, SupportedResponse,

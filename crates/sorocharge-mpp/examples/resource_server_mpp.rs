@@ -19,6 +19,18 @@
 //! Run with:
 //!   cargo run --example resource_server_mpp -p sorocharge-mpp
 
+// An example exits on any failure, so unwrap/expect/panic are the clearest
+// way to say so here. The workspace denies these lints in library code only
+// (see [workspace.lints.clippy] in Cargo.toml, #397), and allows them in
+// examples explicitly, here.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::indexing_slicing
+)]
+
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};

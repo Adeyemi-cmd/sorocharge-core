@@ -244,6 +244,13 @@ impl<'a> NetworkState<'a> {
                 return (lane, guard);
             }
         }
+        // Justified exception to the indexing_slicing deny (#397): `start` is
+        // reduced modulo `self.lanes.len()` above, so it is in bounds whenever
+        // there is a lane, and a network always has at least one: it is
+        // created with one (`vec![Lane::new(..)]` in `Facilitator::new`) and
+        // lanes are only ever added. Returning an Option instead would give
+        // every caller a case that cannot happen and no useful way to handle it.
+        #[allow(clippy::indexing_slicing)]
         let lane = &self.lanes[start];
         (lane, lane.next_sequence.lock().await)
     }

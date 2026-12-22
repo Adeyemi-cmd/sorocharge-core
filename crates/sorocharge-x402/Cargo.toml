@@ -33,3 +33,6 @@ ed25519-dalek = { workspace = true }
 axum = { workspace = true }
 stellar-strkey = { workspace = true }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

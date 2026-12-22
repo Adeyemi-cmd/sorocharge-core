@@ -1259,7 +1259,7 @@ impl<'a> MppServer<'a> {
             let source_parts: Vec<&str> = source.split(':').collect();
             let source_address = if source_parts.len() >= 5 {
                 // take the last part after did:pkh:stellar:{network}:
-                source_parts[source_parts.len() - 1]
+                source_parts.last().copied().unwrap_or(source.as_str())
             } else {
                 source.as_str()
             };
@@ -1623,9 +1623,9 @@ fn hmac_binding(key: &[u8], request_b64: &str, realm: &str, network: &str, inten
     // suffices. We use the full algorithm here for correctness.
     fn block_pad(key: &[u8], opad_byte: u8) -> Vec<u8> {
         let mut padded = vec![opad_byte; 64];
-        let len = key.len().min(64);
-        for i in 0..len {
-            padded[i] ^= key[i];
+        // `zip` stops at the shorter of the two, i.e. at min(key.len(), 64).
+        for (byte, key_byte) in padded.iter_mut().zip(key) {
+            *byte ^= key_byte;
         }
         padded
     }
@@ -1656,9 +1656,10 @@ fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
+    // 64 hex digits make exactly 32 two-digit chunks, one per output byte.
+    for (byte, chunk) in out.iter_mut().zip(s.as_bytes().chunks(2)) {
         let byte_str = std::str::from_utf8(chunk).ok()?;
-        out[i] = u8::from_str_radix(byte_str, 16).ok()?;
+        *byte = u8::from_str_radix(byte_str, 16).ok()?;
     }
     Some(out)
 }
@@ -1696,7 +1697,15 @@ pub struct InMemoryConsumedHashStore {
 
 impl ConsumedHashStore for InMemoryConsumedHashStore {
     fn insert_if_absent(&self, hash_hex: &str) -> bool {
-        let mut set = self.consumed.lock().expect("consumed hash set lock");
+        // A poisoned lock means another thread panicked while holding it.
+        // Inserting into a HashSet cannot leave it half-updated (it only
+        // panics on allocation failure, which aborts), so the set is still
+        // the true record of consumed hashes: keep using it rather than
+        // panicking here and losing the at-most-once guarantee.
+        let mut set = self
+            .consumed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if set.contains(hash_hex) {
             return false;
         }
@@ -1706,13 +1715,7 @@ impl ConsumedHashStore for InMemoryConsumedHashStore {
 }
 
 fn hex_encode_32(bytes: [u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(64);
-    for byte in bytes {
-        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    encoded
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]

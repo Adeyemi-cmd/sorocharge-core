@@ -250,6 +250,66 @@ jobs:
         # Bounded per-target budget; a crash fails the job.
         run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=300 -rss_limit_mb=4096
 
+      - name: Upload the crashing input
+        # A crash's input is committed to `fuzz/corpus/<target>/` as part of
+        # its fix, so the `fuzz-corpus` job replays it on every pull request
+        # from then on (see crates/sorocharge-signer/fuzz/README.md). Keep it
+        # downloadable from the failed run so the fix can include it.
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-crash-${{ matrix.crate }}-${{ matrix.target }}
+          path: crates/${{ matrix.crate }}/fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
+
+  fuzz-corpus:
+    # Every push and pull request replays each fuzz target over its committed
+    # corpus without mutating it (`-runs=0`): seconds of execution that turn
+    # every past fuzz finding, committed to the corpus with its fix, into a
+    # regression test at review time instead of at the next nightly run. The
+    # open-ended search stays in the nightly `fuzz` job above.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [sorocharge-signer, sorocharge-x402, sorocharge-mpp]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/${{ matrix.crate }}/fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz
+
+      - name: Replay every target's committed corpus
+        # Targets come from `cargo fuzz list`, so a new target is covered
+        # without editing this file, and one with no committed corpus fails
+        # here rather than replaying nothing. Any crash exits non-zero.
+        working-directory: crates/${{ matrix.crate }}/fuzz
+        run: |
+          set -euo pipefail
+          targets="$(cargo fuzz list)"
+          if [ -z "$targets" ]; then
+            echo "::error::no fuzz targets found in crates/${{ matrix.crate }}/fuzz"
+            exit 1
+          fi
+          for target in $targets; do
+            corpus="corpus/$target"
+            count="$(git ls-files -- "$corpus" | wc -l)"
+            if [ "$count" -eq 0 ]; then
+              echo "::error::$target has no committed corpus under fuzz/$corpus; commit at least one seed input"
+              exit 1
+            fi
+            echo "::group::$target: replaying $count committed inputs"
+            cargo fuzz run "$target" "$corpus" -- -runs=0
+            echo "::endgroup::"
+          done
+
   semver-checks:
     # Detect unintended semver-breaking API changes against the last released tag.
     runs-on: ubuntu-latest
