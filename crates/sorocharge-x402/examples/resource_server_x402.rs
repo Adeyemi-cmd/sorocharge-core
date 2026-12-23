@@ -39,50 +39,16 @@ use axum::routing::get;
 use axum::Router;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use ed25519_dalek::{Signer as DalekSigner, SigningKey};
-use sorocharge_signer::{Address, Signer, SorochargeError};
+use sorocharge_signer::{Ed25519Signer, Signer};
 use sorocharge_x402::{
     Facilitator, FacilitatorConfig, PaymentPayload, PaymentRequired, PaymentRequirements,
     ResourceInfo, SettlementResponse, StellarExtra, VerifyRequest,
 };
-use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
 
 const NETWORK_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 const PAYMENT_REQUIRED: &str = "PAYMENT-REQUIRED";
 const PAYMENT_SIGNATURE: &str = "PAYMENT-SIGNATURE";
 const PAYMENT_RESPONSE: &str = "PAYMENT-RESPONSE";
-
-struct KeypairSigner {
-    signing_key: SigningKey,
-    address: Address,
-}
-
-impl KeypairSigner {
-    fn from_secret_seed(seed: &str) -> Self {
-        let stellar_strkey::ed25519::PrivateKey(raw_seed) =
-            stellar_strkey::ed25519::PrivateKey::from_string(seed)
-                .expect("secret key must be a valid S... secret seed");
-        let signing_key = SigningKey::from_bytes(&raw_seed);
-        let public_key = signing_key.verifying_key().to_bytes();
-        let address = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-            public_key,
-        ))));
-        Self {
-            signing_key,
-            address,
-        }
-    }
-}
-
-impl Signer for KeypairSigner {
-    fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-        Ok(self.signing_key.sign(preimage).to_bytes())
-    }
-
-    fn address(&self) -> Address {
-        self.address.clone()
-    }
-}
 
 struct AppState {
     /// Shared by every request: it holds the record of settled payments and
@@ -168,7 +134,8 @@ async fn main() {
     let rpc_url = env::var("SOROCHARGE_TESTNET_RPC_URL")
         .unwrap_or_else(|_| "https://soroban-testnet.stellar.org".to_string());
 
-    let signer = KeypairSigner::from_secret_seed(&facilitator_seed);
+    let signer = Ed25519Signer::from_secret_seed(&facilitator_seed)
+        .expect("secret key must be a valid S... secret seed");
     let pay_to = signer.address().to_string();
 let requirements = PaymentRequirements::builder()
         .scheme("exact")
@@ -188,7 +155,7 @@ let requirements = PaymentRequirements::builder()
     let rpc: &'static _ = Box::leak(Box::new(
         stellar_rpc_client::Client::new(&rpc_url).expect("invalid RPC URL"),
     ));
-    let signer: &'static KeypairSigner = Box::leak(Box::new(signer));
+    let signer: &'static Ed25519Signer = Box::leak(Box::new(signer));
     let facilitator = Facilitator::new(
         rpc,
         signer,

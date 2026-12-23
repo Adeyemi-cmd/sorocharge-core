@@ -317,28 +317,12 @@ impl<'a> Facilitator<'a> {
     /// # Example
     ///
     /// ```no_run
-    /// use sorocharge_signer::{Address, Signer, SorochargeError};
+    /// use sorocharge_signer::Ed25519Signer;
     /// use sorocharge_x402::{Facilitator, FacilitatorConfig};
-    ///
-    /// struct FeePayer {
-    ///     address: Address,
-    /// }
-    ///
-    /// impl Signer for FeePayer {
-    ///     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-    ///         todo!("ed25519-sign the sha256 preimage with this fee-paying key")
-    ///     }
-    ///
-    ///     fn address(&self) -> Address {
-    ///         self.address.clone()
-    ///     }
-    /// }
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let rpc: stellar_rpc_client::Client = todo!("a Stellar RPC client pointed at your endpoint");
-    /// # let signer = FeePayer {
-    /// #     address: "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7".parse()?,
-    /// # };
+    /// # let signer = Ed25519Signer::from_seed([0x22; 32]);
     /// let facilitator = Facilitator::new(
     ///     &rpc,
     ///     &signer,
@@ -647,8 +631,13 @@ impl<'a> Facilitator<'a> {
             recipient,
             valid_until_ledger,
         };
+        let signed_entry = SignedEntry::try_from_xdr(auth_entry.clone()).map_err(|e| {
+            X402Error::InvalidPaymentPayload {
+                reason: e.to_string(),
+            }
+        })?;
         verify_entry(
-            &SignedEntry::from_xdr(auth_entry.clone()),
+            &signed_entry,
             &params,
             current_ledger,
             &network.network_passphrase,
@@ -692,27 +681,11 @@ impl<'a> Facilitator<'a> {
     /// ```
     /// # #[tokio::main]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use ed25519_dalek::{Signer as DalekSigner, SigningKey};
-    /// use sorocharge_signer::{Address, SorochargeError, Signer};
+    /// use sorocharge_signer::Ed25519Signer;
     /// use sorocharge_x402::{Facilitator, FacilitatorConfig, VerifyRequest};
-    /// use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
-    ///
-    /// struct FeePayer(SigningKey);
-    ///
-    /// impl Signer for FeePayer {
-    ///     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-    ///         Ok(self.0.sign(preimage).to_bytes())
-    ///     }
-    ///
-    ///     fn address(&self) -> Address {
-    ///         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-    ///             self.0.verifying_key().to_bytes(),
-    ///         ))))
-    ///     }
-    /// }
     ///
     /// let rpc = stellar_rpc_client::Client::new("https://soroban-testnet.stellar.org")?;
-    /// let signer = FeePayer(SigningKey::from_bytes(&[0x22; 32]));
+    /// let signer = Ed25519Signer::from_seed([0x22; 32]);
     /// let facilitator = Facilitator::new(
     ///     &rpc,
     ///     &signer,
