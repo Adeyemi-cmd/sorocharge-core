@@ -1,6 +1,6 @@
 use stellar_xdr::{
     ContractEventBody, ContractEventType, ContractId, DiagnosticEvent, Limits, ReadXdr, ScAddress,
-    ScVal,
+    ScVal, VecM,
 };
 
 use crate::entry::Address;
@@ -23,6 +23,22 @@ fn i128_from_scval(value: &ScVal) -> Option<i128> {
         ScVal::I128(parts) => Some((i128::from(parts.hi) << 64) | i128::from(parts.lo)),
         _ => None,
     }
+}
+
+/// The issuer address named by a SAC event's asset-identifier topic.
+///
+/// A Stellar Asset Contract event carries the asset's SEP-11 identifier as its
+/// third topic (`code:issuer`, or `native` with no issuer). The issuer cannot
+/// be recovered from the contract id alone, so a `mint` event's issuer check
+/// reads it from this topic instead.
+fn asset_issuer_from_topics(topics: &VecM<ScVal>) -> Option<Address> {
+    let ident = match topics.get(2)? {
+        ScVal::String(s) => s.0.to_utf8_string_lossy(),
+        ScVal::Symbol(s) => s.0.to_utf8_string_lossy(),
+        _ => return None,
+    };
+    let (_, issuer) = ident.split_once(':')?;
+    issuer.parse::<Address>().ok()
 }
 
 /// Checks that a simulation's events describe exactly one balance change:
@@ -114,18 +130,6 @@ pub fn verify_transfer_effects(
         });
     };
 
-    let asset = stellar_xdr::ScVal::ContractId(asset_hash.clone()).try_into().map_err(|_| {
-        SorochargeError::UnexpectedBalanceChange {
-            reason: "unable to derive asset from contract id".to_string(),
-        }
-    });
-    let issuer = match &asset {
-        Ok(stellar_xdr::Asset::CreditAlphanum4(a)) => Some(ScAddress::Account(a.issuer.clone())),
-        Ok(stellar_xdr::Asset::CreditAlphanum12(a)) => Some(ScAddress::Account(a.issuer.clone())),
-        Ok(stellar_xdr::Asset::Native) => None,
-        Err(_) => None,
-    };
-
     let mut effects: Vec<BalanceEffect> = Vec::new();
     for encoded in events {
         let event = DiagnosticEvent::from_xdr_base64(encoded, Limits::none()).map_err(|e| {
@@ -174,7 +178,7 @@ pub fn verify_transfer_effects(
                         reason: "mint event lacks a `to` address topic".to_string(),
                     });
                 };
-                if issuer.as_ref() != Some(payer) {
+                if asset_issuer_from_topics(&body.topics).as_ref() != Some(payer) {
                     return Err(SorochargeError::UnexpectedBalanceChange {
                         reason: "mint event where payer is not the asset issuer".to_string(),
                     });
@@ -224,10 +228,7 @@ pub fn verify_transfer_effects(
         BalanceEffect::Mint {
             to,
             amount: event_amount,
-        } => {
-            let payer_is_issuer = issuer.as_ref().map_or(false, |i| i == payer);
-            payer_is_issuer && to == recipient && *event_amount == amount
-        }
+        } => to == recipient && *event_amount == amount,
         BalanceEffect::Burn {
             from,
             amount: event_amount,

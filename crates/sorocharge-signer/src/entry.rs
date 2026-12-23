@@ -462,6 +462,10 @@ mod golden_vector_tests {
         nonce: String,
         #[serde(default)]
         delegate_signers: Vec<String>,
+        #[serde(default)]
+        signing_payload_sha256: String,
+        #[serde(default)]
+        network_passphrase: String,
         unsigned_entry_xdr_base64: String,
     }
 
@@ -599,6 +603,62 @@ mod golden_vector_tests {
         assert_eq!(
             actual_bytes, expected_bytes,
             "sorocharge-signer's AddressV2 unsigned entry XDR must be byte-identical to @stellar/stellar-sdk 17.2.0's output"
+        );
+    }
+
+    /// An AddressV2 entry whose payer is a contract (C...) address. CAP-71's
+    /// address-bound preimage hashes the address into the payload, and
+    /// smart-wallet payers are contracts; both the entry bytes and
+    /// `signing_payload` must match the reference SDK for this shape.
+    #[test]
+    fn address_v2_with_contract_payer_matches_reference_sdk_byte_for_byte() {
+        let fixture = load_fixture("address_v2_contract_payer");
+
+        let params = ChargeParams {
+            asset_contract: fixture.asset_contract.parse::<ScAddress>().unwrap(),
+            amount: fixture.amount.parse().unwrap(),
+            payer: fixture.payer.parse::<ScAddress>().unwrap(),
+            recipient: fixture.recipient.parse::<ScAddress>().unwrap(),
+            valid_until_ledger: fixture.valid_until_ledger,
+        };
+        assert!(
+            matches!(params.payer, ScAddress::Contract(_)),
+            "fixture payer must be a contract (C...) address, got {}",
+            fixture.payer
+        );
+        let nonce: i64 = fixture.nonce.parse().unwrap();
+
+        let unsigned = build_charge_entry_with_nonce(&params, CredentialKind::AddressV2, nonce)
+            .expect("build_charge_entry_with_nonce should succeed for AddressV2 credentials");
+
+        let expected = SorobanAuthorizationEntry::from_xdr_base64(
+            &fixture.unsigned_entry_xdr_base64,
+            Limits::none(),
+        )
+        .expect("fixture XDR should decode");
+
+        let actual_bytes = unsigned
+            .as_xdr()
+            .to_xdr(Limits::none())
+            .expect("constructed entry should encode to XDR");
+        let expected_bytes = expected
+            .to_xdr(Limits::none())
+            .expect("decoded fixture should re-encode to XDR");
+        assert_eq!(
+            actual_bytes, expected_bytes,
+            "sorocharge-signer's AddressV2 contract-payer entry XDR must be byte-identical to @stellar/stellar-sdk 17.4.0's output"
+        );
+
+        let payload = crate::sign::signing_payload(
+            &unsigned.as_xdr().credentials,
+            &unsigned.as_xdr().root_invocation,
+            &fixture.network_passphrase,
+        )
+        .expect("signing_payload should reconstruct for a contract payer");
+        let payload_hex: String = payload.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            payload_hex, fixture.signing_payload_sha256,
+            "signing_payload for an AddressV2 contract payer must match the reference SDK's preimage hash"
         );
     }
 
@@ -988,9 +1048,8 @@ mod golden_vector_tests {
         let signed = sign_entry(unsigned, &signer, network_passphrase)
             .expect("sign_entry should succeed for the fixture payer's key");
 
-        assert_eq!(
-            verify_entry(&signed, &params, current_ledger, network_passphrase),
-            Ok(()),
+        assert!(
+            verify_entry(&signed, &params, current_ledger, network_passphrase).is_ok(),
             "verify_entry must accept an entry whose amount matches exactly"
         );
 

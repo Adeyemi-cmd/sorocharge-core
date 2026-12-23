@@ -122,8 +122,12 @@ pub fn verify_entry(
     expected: &ChargeParams,
     current_ledger: u32,
     network_passphrase: &str,
-) -> Result<(), SorochargeError>;
+) -> Result<VerifiedCharge, SorochargeError>;
 ```
+
+On success it returns the `VerifiedCharge` fields it checked — `payer`, `nonce`,
+`signature_expiration_ledger`, and `credential_kind` — so callers can use them without
+re-decoding the entry.
 
 Fails closed, in this order:
 

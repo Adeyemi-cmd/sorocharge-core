@@ -9,6 +9,17 @@ bump may break the API.
 
 ### Added
 
+- `VerifiedCharge`, returned by `sorocharge_signer::verify_entry` with the
+  verified payer, nonce, signature expiration ledger, and credential kind
+  (#386).
+- A seeded 300-case differential fixture for `signing_payload`, compared
+  against `@stellar/stellar-sdk`'s preimage hashing across credential kinds,
+  networks, nonces, ledgers, and i128 amounts (#384).
+- A golden vector for an `AddressV2` entry whose payer is a contract (`C...`)
+  address, including its signing-payload hash (#387).
+- `sorocharge-signer` builds for `wasm32-unknown-unknown`; CI checks the
+  target on every run, and `getrandom` uses its `wasm_js` backend there
+  (#388).
 - `SettlementStore`, with `InMemorySettlementStore` as the default, and
   `Facilitator::with_settlement_store`. `settle` now submits a payment at
   most once: repeats return the original outcome and concurrent duplicates
@@ -60,6 +71,13 @@ bump may break the API.
 
 ### Changed
 
+- **Breaking:** `verify_entry` now returns `Result<VerifiedCharge, SorochargeError>`
+  instead of `Result<(), SorochargeError>` (#386). Both protocol adapters use
+  the returned fields rather than re-reading them from the entry.
+- **Breaking:** `sorocharge-signer`'s `retry_get` now requires the optional
+  `http` feature, which is off by default so the signing engine builds for
+  `wasm32-unknown-unknown`. The x402 and MPP adapters enable it; a direct
+  consumer calling `retry_get` must enable `features = ["http"]` (#388).
 - **Breaking:** `Facilitator::new` returns `Result<Self, X402Error>` and
   rejects a passphrase it has no CAIP-2 identifier for. `supported()`
   previously advertised `stellar:testnet` in that case (#401).
@@ -112,6 +130,9 @@ bump may break the API.
 
 ### CI
 
+- A `wasm` job builds `sorocharge-signer` for `wasm32-unknown-unknown`, and
+  the golden-vector job regenerates `signing_payload_cases.json` alongside
+  the other fixtures (#384, #388).
 - A `malware-scan` job runs `scripts/malware_scan.py` against
   `security/malware_iocs.json` and scans the checkout with ClamAV on every
   push and pull request; it is required under branch protection.

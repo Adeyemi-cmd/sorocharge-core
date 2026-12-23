@@ -9,6 +9,7 @@
 // run, which is what lets CI regenerate the fixtures and diff them against
 // what's committed.
 
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,6 +21,7 @@ import {
   xdr,
   nativeToScVal,
   authorizeEntry,
+  buildAuthorizationEntryPreimage,
   buildWithDelegatesEntry,
   Operation,
   TransactionBuilder,
@@ -52,12 +54,12 @@ const maxAmount = (1n << 127n) - 1n; // i128::MAX
 const validUntilLedger = 123456;
 const nonce = 42n; // fixed for reproducibility; a real client uses a random nonce
 
-function buildTransferInvocation(amount) {
+function buildTransferInvocation(amount, from = payer) {
   const invokeArgs = new xdr.InvokeContractArgs({
     contractAddress: new Address(assetContract).toScAddress(),
     functionName: "transfer",
     args: [
-      nativeToScVal(payer, { type: "address" }),
+      nativeToScVal(from, { type: "address" }),
       nativeToScVal(recipient, { type: "address" }),
       nativeToScVal(amount, { type: "i128" }),
     ],
@@ -87,9 +89,9 @@ function buildLegacyEntry(amount) {
   });
 }
 
-function buildAddressV2Entry() {
+function buildAddressV2Entry(entryPayer = payer, entryAmount = amount) {
   const addressCredentials = new xdr.SorobanAddressCredentials({
-    address: new Address(payer).toScAddress(),
+    address: new Address(entryPayer).toScAddress(),
     nonce,
     signatureExpirationLedger: validUntilLedger,
     signature: xdr.ScVal.scvVec([]),
@@ -98,7 +100,7 @@ function buildAddressV2Entry() {
   return new xdr.SorobanAuthorizationEntry({
     credentials:
       xdr.SorobanCredentials.sorobanCredentialsAddressV2(addressCredentials),
-    rootInvocation: buildTransferInvocation(amount),
+    rootInvocation: buildTransferInvocation(entryAmount, entryPayer),
   });
 }
 
@@ -212,6 +214,28 @@ function writeFixture(
 
 writeFixture("legacy_transfer", buildLegacyEntry(amount));
 writeFixture("address_v2_transfer", buildAddressV2Entry());
+
+// An AddressV2 entry whose payer is a contract (C...) address. CAP-71's
+// address-bound preimage hashes the address in, and smart-wallet payers are
+// contracts; this fixture proves both the entry bytes and the signing payload
+// match the reference SDK for that shape.
+const contractPayer = StrKey.encodeContract(fixedSeed(0x77));
+const contractPayerEntry = buildAddressV2Entry(contractPayer);
+const contractPayerPreimage = buildAuthorizationEntryPreimage(
+  contractPayerEntry,
+  validUntilLedger,
+  Networks.TESTNET,
+);
+const contractPayerPayload = createHash("sha256")
+  .update(contractPayerPreimage.toXdr())
+  .digest("hex");
+writeFixture("address_v2_contract_payer", contractPayerEntry, {
+  description:
+    "address_v2_contract_payer: an unsigned AddressV2 entry whose payer is a contract (C...) address, with the reference SDK's signing-payload hash",
+  payer: contractPayer,
+  network_passphrase: Networks.TESTNET,
+  signing_payload_sha256: contractPayerPayload,
+});
 
 // The two numeric boundaries of the i128 amount field, both through the
 // same legacy-credential builder so the only variable under test is the
@@ -473,11 +497,11 @@ function buildX402PaymentEnvelope(signedEntry) {
   const tx = new xdr.Transaction({
     sourceAccount: allZeroSourceAccount,
     fee: 0,
-    seqNum: xdr.SequenceNumber.fromString("0"),
+    seqNum: 0n,
     cond: xdr.Preconditions.precondNone(),
     memo: xdr.Memo.memoNone(),
     operations: [operation],
-    ext: new xdr.TransactionExt(0),
+    ext: xdr.TransactionExt.v0(),
   });
   const v1Envelope = new xdr.TransactionV1Envelope({
     tx,
@@ -533,11 +557,11 @@ function buildX402SettlementTx() {
   return new xdr.Transaction({
     sourceAccount,
     fee: settlementFee,
-    seqNum: xdr.SequenceNumber.fromString(settlementSeqNum),
+    seqNum: BigInt(settlementSeqNum),
     cond: xdr.Preconditions.precondNone(),
     memo: xdr.Memo.memoNone(),
     operations: [operation],
-    ext: new xdr.TransactionExt(1, mppSorobanData),
+    ext: xdr.TransactionExt.sorobanData(mppSorobanData),
   });
 }
 
@@ -547,9 +571,9 @@ const settlementV1EnvelopeUnsigned = new xdr.TransactionV1Envelope({
   signatures: [],
 });
 const settlementTransaction = TransactionBuilder.fromXDR(
-  xdr.TransactionEnvelope.envelopeTypeTx(
-    settlementV1EnvelopeUnsigned,
-  ).toXDR("base64"),
+  xdr.TransactionEnvelope.envelopeTypeTx(settlementV1EnvelopeUnsigned).toXDR(
+    "base64",
+  ),
   networkPassphrase,
 );
 settlementTransaction.sign(facilitatorKeypair);

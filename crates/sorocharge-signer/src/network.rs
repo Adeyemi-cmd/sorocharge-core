@@ -1,11 +1,13 @@
 use crate::SorochargeError;
 
+#[cfg(feature = "http")]
 use std::time::Duration;
 
 const PUBNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
 const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 
 /// Maximum number of attempts for [`retry_get`] before giving up.
+#[cfg(feature = "http")]
 const MAX_RETRY_ATTEMPTS: u32 = 3;
 
 /// Maps a Stellar network passphrase to its CAIP-2 identifier.
@@ -76,6 +78,7 @@ pub fn caip2_for_passphrase(network_passphrase: &str) -> Result<&'static str, So
 /// - `url` — the URL to GET, cloned per attempt.
 /// - `map_error` — converts a failure reason string into the caller's error
 ///   type.
+#[cfg(feature = "http")]
 pub async fn retry_get<F, E>(
     http: &reqwest::Client,
     url: impl reqwest::IntoUrl + Clone,
@@ -143,7 +146,7 @@ mod tests {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "http"))]
     mod retry_get_tests {
         use super::*;
 
