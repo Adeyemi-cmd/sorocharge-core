@@ -624,6 +624,14 @@ pub struct SupportedResponse {
     pub signers: BTreeMap<String, Vec<String>>,
 }
 
+impl PaymentRequirements {
+    /// Starts a validated builder for these requirements.
+    #[must_use]
+    pub fn builder() -> PaymentRequirementsBuilder {
+        PaymentRequirementsBuilder::new()
+    }
+}
+
 /// A validated builder for [`PaymentRequirements`].
 #[derive(Debug, Clone)]
 pub struct PaymentRequirementsBuilder {
@@ -685,6 +693,11 @@ impl PaymentRequirementsBuilder {
         self
     }
 
+    pub fn extra(mut self, extra: StellarExtra) -> Self {
+        self.are_fees_sponsored = extra.are_fees_sponsored;
+        self
+    }
+
     /// Validates all fields and builds the [`PaymentRequirements`].
     pub fn build(self) -> Result<PaymentRequirements, crate::error::X402Error> {
         if self.scheme != "exact" {
@@ -697,9 +710,12 @@ impl PaymentRequirementsBuilder {
                 network: self.network,
             });
         }
-        let parsed_amount = self.amount.parse::<i128>().map_err(|_| crate::error::X402Error::InvalidAmount {
-            amount: self.amount.clone(),
-        })?;
+        let parsed_amount =
+            self.amount
+                .parse::<i128>()
+                .map_err(|_| crate::error::X402Error::InvalidAmount {
+                    amount: self.amount.clone(),
+                })?;
         if parsed_amount <= 0 {
             return Err(crate::error::X402Error::InvalidAmount {
                 amount: self.amount.clone(),
@@ -738,6 +754,14 @@ impl PaymentRequirementsBuilder {
 impl Default for PaymentRequirementsBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl PaymentRequired {
+    /// Starts a validated builder for this challenge.
+    #[must_use]
+    pub fn builder() -> PaymentRequiredBuilder {
+        PaymentRequiredBuilder::new()
     }
 }
 
@@ -1126,7 +1150,7 @@ mod tests {
     fn builder_validates_correctly() {
         let req = PaymentRequirementsBuilder::new()
             .asset("CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA")
-            .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
+            .pay_to("GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7")
             .build();
         assert!(req.is_ok());
 
@@ -1144,14 +1168,20 @@ mod tests {
             .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
             .amount("not-a-number")
             .build();
-        assert!(matches!(res, Err(crate::error::X402Error::InvalidAmount { .. })));
+        assert!(matches!(
+            res,
+            Err(crate::error::X402Error::InvalidAmount { .. })
+        ));
 
         let res2 = PaymentRequirementsBuilder::new()
             .asset("CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA")
             .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
             .amount("-100")
             .build();
-        assert!(matches!(res2, Err(crate::error::X402Error::InvalidAmount { .. })));
+        assert!(matches!(
+            res2,
+            Err(crate::error::X402Error::InvalidAmount { .. })
+        ));
     }
 
     #[test]
@@ -1160,7 +1190,10 @@ mod tests {
             .asset("BADASSET")
             .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
             .build();
-        assert!(matches!(res, Err(crate::error::X402Error::InvalidAsset { .. })));
+        assert!(matches!(
+            res,
+            Err(crate::error::X402Error::InvalidAsset { .. })
+        ));
     }
 
     #[test]
@@ -1169,37 +1202,49 @@ mod tests {
             .asset("CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA")
             .pay_to("BADPAYTO")
             .build();
-        assert!(matches!(res, Err(crate::error::X402Error::InvalidPayTo { .. })));
+        assert!(matches!(
+            res,
+            Err(crate::error::X402Error::InvalidPayTo { .. })
+        ));
     }
 
     #[test]
     fn builder_rejects_unsupported_network() {
         let res = PaymentRequirementsBuilder::new()
             .asset("CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA")
-            .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
+            .pay_to("GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7")
             .network("stellar:unknown")
             .build();
-        assert!(matches!(res, Err(crate::error::X402Error::UnsupportedNetwork { .. })));
+        assert!(matches!(
+            res,
+            Err(crate::error::X402Error::UnsupportedNetwork { .. })
+        ));
     }
 
     #[test]
     fn builder_rejects_invalid_scheme() {
         let res = PaymentRequirementsBuilder::new()
             .asset("CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA")
-            .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
+            .pay_to("GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7")
             .scheme("invalid")
             .build();
-        assert!(matches!(res, Err(crate::error::X402Error::InvalidScheme { .. })));
+        assert!(matches!(
+            res,
+            Err(crate::error::X402Error::InvalidScheme { .. })
+        ));
     }
 
     #[test]
     fn builder_rejects_invalid_timeout() {
         let res = PaymentRequirementsBuilder::new()
             .asset("CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA")
-            .pay_to("GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO")
+            .pay_to("GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7")
             .max_timeout_seconds(0)
             .build();
-        assert!(matches!(res, Err(crate::error::X402Error::InvalidMaxTimeoutSeconds { .. })));
+        assert!(matches!(
+            res,
+            Err(crate::error::X402Error::InvalidMaxTimeoutSeconds { .. })
+        ));
     }
 
     #[test]

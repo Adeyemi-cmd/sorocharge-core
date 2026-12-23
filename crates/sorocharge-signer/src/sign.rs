@@ -842,7 +842,9 @@ mod golden_vector_tests {
         struct ContractAddressSigner(Address);
         impl Signer for ContractAddressSigner {
             fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-                Ok(SigningKey::from_bytes(&[0x11u8; 32]).sign(preimage).to_bytes())
+                Ok(SigningKey::from_bytes(&[0x11u8; 32])
+                    .sign(preimage)
+                    .to_bytes())
             }
             fn address(&self) -> Address {
                 self.0.clone()
@@ -1042,13 +1044,13 @@ mod try_from_xdr_tests {
         signer: &Ed25519Signer,
     ) -> SorobanAuthorizationEntry {
         let payer = Ed25519Signer::from_seed([0x22u8; 32]).address();
-        let signers = delegates.iter().map(|delegate| delegate.address()).collect();
-        let unsigned = build_charge_entry_with_nonce(
-            &params(payer),
-            CredentialKind::Delegated { signers },
-            7,
-        )
-        .unwrap();
+        let signers = delegates
+            .iter()
+            .map(|delegate| delegate.address())
+            .collect();
+        let unsigned =
+            build_charge_entry_with_nonce(&params(payer), CredentialKind::Delegated { signers }, 7)
+                .unwrap();
         sign_entry(unsigned, signer, NETWORK)
             .expect("sign_entry should succeed for a delegate")
             .as_xdr()
@@ -1114,10 +1116,7 @@ mod try_from_xdr_tests {
     fn rejects_duplicate_delegate_signers() {
         let first = Ed25519Signer::from_seed([0x33u8; 32]);
         let second = Ed25519Signer::from_seed([0x44u8; 32]);
-        let signed = delegated_signed(
-            &[Ed25519Signer::from_seed([0x33u8; 32]), second],
-            &first,
-        );
+        let signed = delegated_signed(&[Ed25519Signer::from_seed([0x33u8; 32]), second], &first);
         let SorobanCredentials::AddressWithDelegates(mut credentials) = signed.credentials.clone()
         else {
             panic!("expected AddressWithDelegates credentials");
@@ -1145,10 +1144,7 @@ mod try_from_xdr_tests {
     fn rejects_unsorted_delegate_signers() {
         let first = Ed25519Signer::from_seed([0x33u8; 32]);
         let second = Ed25519Signer::from_seed([0x44u8; 32]);
-        let signed = delegated_signed(
-            &[Ed25519Signer::from_seed([0x33u8; 32]), second],
-            &first,
-        );
+        let signed = delegated_signed(&[Ed25519Signer::from_seed([0x33u8; 32]), second], &first);
         let SorobanCredentials::AddressWithDelegates(mut credentials) = signed.credentials.clone()
         else {
             panic!("expected AddressWithDelegates credentials");

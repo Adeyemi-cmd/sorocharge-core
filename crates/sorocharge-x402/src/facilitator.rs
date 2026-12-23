@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use sorocharge_signer::{
@@ -47,6 +47,11 @@ const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
 /// The default safety ceiling on a settlement's simulation-derived fee, per
 /// the spec's suggested default.
 const DEFAULT_MAX_TRANSACTION_FEE_STROOPS: i64 = 50_000;
+/// Default ceiling on how long a settlement transaction stays valid, and how
+/// long `settle` waits for confirmation.
+const DEFAULT_SETTLE_TIMEOUT_SECONDS: u64 = 30;
+/// Conservative default ceiling on `paymentRequirements.maxTimeoutSeconds`.
+const DEFAULT_MAX_TIMEOUT_SECONDS_CEILING: u64 = 3_600;
 /// The spec's required minimum inclusion buffer added to the simulated
 /// resource fee.
 pub const MIN_INCLUSION_BUFFER_STROOPS: i64 = 100;
@@ -73,11 +78,10 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// use std::time::Duration;
 /// use sorocharge_x402::FacilitatorConfig;
 ///
-/// let config = FacilitatorConfig {
-///     max_transaction_fee_stroops: 100_000,
-///     inclusion_buffer_stroops: 200,
-///     rpc_timeout: Duration::from_secs(30),
-/// };
+/// let mut config = FacilitatorConfig::default();
+/// config.max_transaction_fee_stroops = 100_000;
+/// config.inclusion_buffer_stroops = 200;
+/// config.rpc_timeout = Duration::from_secs(30);
 ///
 /// assert_eq!(config.max_transaction_fee_stroops, 100_000);
 /// assert_eq!(config.inclusion_buffer_stroops, 200);
@@ -93,6 +97,11 @@ pub struct FacilitatorConfig {
     /// confirmation window for `sendTransaction`. Defaults to 30 seconds
     /// ([`DEFAULT_RPC_TIMEOUT`]).
     pub rpc_timeout: Duration,
+    /// Ceiling on `paymentRequirements.maxTimeoutSeconds`.
+    pub max_timeout_seconds: u64,
+    /// Upper time bound for a settlement transaction and how long `settle`
+    /// waits for confirmation.
+    pub settle_timeout_seconds: u64,
 }
 
 impl Default for FacilitatorConfig {
@@ -101,6 +110,8 @@ impl Default for FacilitatorConfig {
             max_transaction_fee_stroops: DEFAULT_MAX_TRANSACTION_FEE_STROOPS,
             inclusion_buffer_stroops: MIN_INCLUSION_BUFFER_STROOPS,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
+            max_timeout_seconds: DEFAULT_MAX_TIMEOUT_SECONDS_CEILING,
+            settle_timeout_seconds: DEFAULT_SETTLE_TIMEOUT_SECONDS,
         }
     }
 }
@@ -990,8 +1001,7 @@ impl<'a> Facilitator<'a> {
         // on-chain and for how long this call waits on confirmation below,
         // so a submission that times out is reliably one that can no
         // longer land later (see `rebuild_for_settlement`'s doc in `tx.rs`).
-        let max_time_unix = unix_time_now()
-            .saturating_add(self.config.settle_timeout_seconds);
+        let max_time_unix = unix_time_now().saturating_add(self.config.settle_timeout_seconds);
 
         // Refresh Soroban resource data and fee from a settle-time
         // simulation of the tx as the facilitator will actually submit it
@@ -1003,6 +1013,7 @@ impl<'a> Facilitator<'a> {
                 0,
                 SequenceNumber(sequence),
                 TransactionExt::V0,
+                max_time_unix,
             ),
             signatures: Default::default(),
         });
@@ -1022,7 +1033,7 @@ impl<'a> Facilitator<'a> {
                 format!("settlement simulation failed: {error}"),
             ));
         }
-        verify_transfer_effects(
+        if let Err(e) = verify_transfer_effects(
             &simulation.events,
             &params.asset_contract,
             &params.payer,
@@ -1067,6 +1078,7 @@ impl<'a> Facilitator<'a> {
                 u32::try_from(fee).unwrap_or(u32::MAX),
                 SequenceNumber(sequence),
                 TransactionExt::V1(soroban_data.clone()),
+                max_time_unix,
             );
             let hash =
                 Hash(
@@ -1131,14 +1143,31 @@ impl<'a> Facilitator<'a> {
         )
         .await
         {
-            Ok(Ok(_)) => SettlementResponse {
-                success: true,
-                error_reason: None,
-                payer,
-                transaction: hash.to_string(),
-                network: network.to_string(),
-                amount: Some(params.amount.to_string()),
-            },
+            Ok(Ok(response)) => {
+                if response.status == "SUCCESS" {
+                    let landed_events = landed_transfer_events(&response)?;
+                    if let Err(e) = verify_transfer_effects(
+                        &landed_events,
+                        &params.asset_contract,
+                        &params.payer,
+                        &params.recipient,
+                        params.amount,
+                    ) {
+                        return Err(X402Error::SettledTransferMismatch {
+                            transaction_hash: hash.to_string(),
+                            reason: e.to_string(),
+                        });
+                    }
+                }
+                SettlementResponse {
+                    success: true,
+                    error_reason: None,
+                    payer,
+                    transaction: hash.to_string(),
+                    network: network.to_string(),
+                    amount: Some(params.amount.to_string()),
+                }
+            }
             // While polling, this variant means the transaction was included
             // in a ledger and failed there.
             Ok(Err(stellar_rpc_client::Error::TransactionSubmissionFailed(_))) => {
@@ -1245,26 +1274,23 @@ fn unix_time_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// The single, documented conversion point from any `X402Error` `settle`
-/// encounters to the wire-shaped `SettlementResponse` the spec requires —
-/// see [`crate::error::X402Error`]'s top-level doc for the rule this
-/// implements. `payer`/`amount` are `Some` whenever `settle` had already
-/// resolved the payment's `ChargeParams` before the failure (i.e. every
-/// failure except one in `Facilitator::validate` itself).
-fn settlement_error_response(
-    network: String,
-    payer: Option<String>,
-    amount: Option<i128>,
-    error: &X402Error,
-) -> SettlementResponse {
-    SettlementResponse {
-        success: false,
-        error_reason: Some(error.to_string()),
-        payer,
-        transaction: String::new(),
-        network,
-        amount: amount.map(|a| a.to_string()),
-    }
+/// Re-encodes the diagnostic events a landed `GetTransactionResponse` decoded
+/// from its result meta, back to base64 XDR for `verify_transfer_effects`.
+fn landed_transfer_events(
+    response: &stellar_rpc_client::GetTransactionResponse,
+) -> Result<Vec<String>, X402Error> {
+    response
+        .events
+        .diagnostic_events
+        .iter()
+        .map(|event| {
+            event
+                .to_xdr_base64(Limits::none())
+                .map_err(|e| X402Error::XdrEncodingFailed {
+                    reason: format!("landed diagnostic event: {e}"),
+                })
+        })
+        .collect()
 }
 
 fn tx_source_matches(source: &stellar_xdr::MuxedAccount, address: &Address) -> bool {
@@ -1593,7 +1619,8 @@ mod tests {
             &facilitator_signer,
             NETWORK.to_string(),
             FacilitatorConfig::default(),
-        );
+        )
+        .expect("supported network");
 
         let result = facilitator.validate(&request).await;
         assert!(
@@ -1621,7 +1648,13 @@ mod tests {
 
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
         let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
-        let facilitator = Facilitator::new(&rpc_client, &facilitator_signer, NETWORK.to_string(), config.clone());
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            config.clone(),
+        )
+        .expect("supported network");
 
         let result = facilitator.validate(&request).await;
         match result {
@@ -1653,7 +1686,13 @@ mod tests {
 
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
         let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
-        let facilitator = Facilitator::new(&rpc_client, &facilitator_signer, NETWORK.to_string(), config);
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            config,
+        )
+        .expect("supported network");
 
         let result = facilitator.validate(&request).await;
         assert!(
@@ -1684,23 +1723,17 @@ mod tests {
         )
         .expect("supported network");
 
-        // Per `X402Error`'s documented rule, `settle` never returns `Err`
-        // for this: it surfaces as `Ok(SettlementResponse { success: false, .. })`
-        // carrying the `FeeExceedsCeiling` reason text.
-        let response = facilitator.settle(&request).await.expect("settle never errs");
-        assert!(!response.success, "a fee above the ceiling must not settle");
-        let reason = response
-            .error_reason
-            .expect("a failed settlement must carry a reason");
-        assert!(
-            reason.contains("60100") && reason.contains("50000"),
-            "expected the fee and ceiling in the reason, got {reason:?}"
-        );
-        assert_eq!(
-            response.payer.as_deref(),
-            Some(params.payer.to_string().as_str()),
-            "the payer resolved during validation must still be reported"
-        );
+        let result = facilitator.settle(&request).await;
+        match result {
+            Err(X402Error::FeeExceedsCeiling {
+                fee_stroops,
+                ceiling_stroops,
+            }) => {
+                assert_eq!(fee_stroops, 60_100);
+                assert_eq!(ceiling_stroops, 50_000);
+            }
+            other => panic!("expected FeeExceedsCeiling, got {other:?}"),
+        }
     }
 
     /// A Stellar RPC call failing during validation must surface as exactly
@@ -1735,11 +1768,9 @@ mod tests {
     }
 
     /// Verification succeeding but submission failing on the RPC must surface
-    /// as an `Ok(SettlementResponse { success: false, .. })` carrying the
-    /// `SettlementFailed` reason text — per `X402Error`'s documented
-    /// Err-vs-Ok(false) rule, not as a bare `Err`.
+    /// as `SettlementFailed` carrying the submission error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn maps_a_failing_submission_to_a_failed_settlement_response() {
+    async fn maps_a_failing_submission_to_settlement_failed() {
         let facilitator_signer = TestSigner::from_seed([0x22; 32]);
         let payer = TestSigner::from_seed([0x33; 32]);
         let params = charge_params(&payer.address());
@@ -1756,23 +1787,15 @@ mod tests {
         )
         .expect("supported network");
 
-        let response = facilitator
-            .settle(&request)
-            .await
-            .expect("settle never errs");
-        assert!(!response.success, "a failed submission must not settle");
-        let reason = response
-            .error_reason
-            .expect("a failed settlement must carry a reason");
-        assert!(
-            reason.contains("forced sendTransaction failure"),
-            "expected the submission error to be carried back, got {reason:?}"
-        );
-        assert_eq!(
-            response.payer.as_deref(),
-            Some(params.payer.to_string().as_str()),
-            "the payer resolved during validation must still be reported"
-        );
+        match facilitator.settle(&request).await {
+            Err(X402Error::SettlementFailed { reason }) => {
+                assert!(
+                    reason.contains("forced sendTransaction failure"),
+                    "expected the submission error to be carried back, got {reason:?}"
+                );
+            }
+            other => panic!("expected SettlementFailed, got {other:?}"),
+        }
         assert!(
             rpc.methods().contains(&"simulateTransaction".to_string()),
             "verification must have succeeded before submission failed"
@@ -1906,7 +1929,7 @@ mod tests {
         // transaction's own result-meta events report a different
         // recipient entirely — modeling state that changed, or a token
         // contract upgrade, between simulation and execution.
-        let other_recipient: Address = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJ3XHA"
+        let other_recipient: Address = "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7"
             .parse()
             .expect("valid address");
         rpc.set_landed_events(vec![transfer_event_xdr(
@@ -1921,7 +1944,8 @@ mod tests {
             &facilitator_signer,
             NETWORK.to_string(),
             FacilitatorConfig::default(),
-        );
+        )
+        .expect("supported network");
 
         match facilitator.settle(&request).await {
             Err(X402Error::SettledTransferMismatch {

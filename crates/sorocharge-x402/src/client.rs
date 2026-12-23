@@ -261,7 +261,6 @@ fn encode_header_json<T: serde::Serialize>(value: &T) -> Result<String, X402Erro
 /// directly.
 pub struct X402Client {
     http: reqwest::Client,
-rpc: Option<stellar_rpc_client::Client>,
     credential_kind: CredentialKind,
     policy: SpendingPolicy,
 }
@@ -292,9 +291,8 @@ impl X402Client {
             .map_err(|e| X402Error::HttpClientBuildFailed {
                 reason: e.to_string(),
             })?;
-Ok(Self {
+        Ok(Self {
             http,
-            rpc: None,
             // Legacy stays the default: the x402 Stellar spec permits
             // AddressV2 too, but notes that recording-mode simulation still
             // returns the legacy arm as of Protocol 28, so legacy has the
@@ -304,7 +302,6 @@ Ok(Self {
             // "Spending policy" on `X402Client`.
             policy: SpendingPolicy::deny_all(),
         })
-            credential_kind:
     }
 
     /// Sets the [`SpendingPolicy`] every payment is checked against before it
@@ -634,28 +631,6 @@ Ok(Self {
         url: &str,
         signer: &dyn Signer,
         network_passphrase: &str,
-    ) -> Result<reqwest::Response, X402Error> {
-        let current_ledger = if let Some(ref rpc) = self.rpc {
-            rpc.get_latest_ledger()
-                .await
-                .map_err(|e| X402Error::RpcFailed {
-                    reason: e.to_string(),
-                })?
-                .sequence
-        } else {
-            return Err(X402Error::RpcFailed {
-                reason: "no rpc client configured on X402Client; use with_rpc() or provide get_with_payment_override".to_string(),
-            });
-        };
-        self.get_with_payment_override(url, signer, network_passphrase, current_ledger)
-            .await
-    }
-
-    pub async fn get_with_payment_override(
-        &self,
-        url: &str,
-        signer: &dyn Signer,
-        network_passphrase: &str,
         current_ledger: u32,
     ) -> Result<reqwest::Response, X402Error> {
         let paid = self
@@ -663,6 +638,19 @@ Ok(Self {
             .send_with_payment(signer, network_passphrase, current_ledger)
             .await?;
         Ok(paid.response)
+    }
+
+    /// Alias kept for callers that already have an explicit ledger and want
+    /// to make the override visible in the call site.
+    pub async fn get_with_payment_override(
+        &self,
+        url: &str,
+        signer: &dyn Signer,
+        network_passphrase: &str,
+        current_ledger: u32,
+    ) -> Result<reqwest::Response, X402Error> {
+        self.get_with_payment(url, signer, network_passphrase, current_ledger)
+            .await
     }
 
     async fn execute_payment_request(
@@ -889,8 +877,27 @@ Ok(Self {
                 .get_with_payment(url, signer, network_passphrase, current_ledger)
                 .await;
         }
+        let reason = response
+            .headers()
+            .get(PAYMENT_REQUIRED_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| decode_header_json::<PaymentRequired>(v).ok())
+            .and_then(|p| p.error);
+        let status = response.status().as_u16();
+        let body = if reason.is_some() {
+            None
+        } else {
+            response
+                .text()
+                .await
+                .ok()
+                .filter(|b| !b.is_empty())
+                .map(|b| b.chars().take(MAX_CAPTURED_BODY_LEN).collect())
+        };
         Err(X402Error::UnexpectedStatusAfterPayment {
-            status: response.status().as_u16(),
+            status,
+            reason,
+            body,
         })
     }
 }
@@ -1257,7 +1264,7 @@ mod tests {
             "",
         )
         .await;
-        let client = X402Client::new(Duration::from_secs(5)).expect("client");
+        let client = permissive_client();
         let signer = TestSigner::from_seed([0x55; 32]);
 
         let result = client.get_with_payment(&url, &signer, NETWORK, 1_000).await;
@@ -1285,7 +1292,7 @@ mod tests {
             "insufficient funds",
         )
         .await;
-        let client = X402Client::new(Duration::from_secs(5)).expect("client");
+        let client = permissive_client();
         let signer = TestSigner::from_seed([0x55; 32]);
 
         let result = client.get_with_payment(&url, &signer, NETWORK, 1_000).await;
@@ -1313,7 +1320,7 @@ mod tests {
             "internal error",
         )
         .await;
-        let client = X402Client::new(Duration::from_secs(5)).expect("client");
+        let client = permissive_client();
         let signer = TestSigner::from_seed([0x55; 32]);
 
         let result = client.get_with_payment(&url, &signer, NETWORK, 1_000).await;
@@ -1411,7 +1418,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stale_override_ledger_produces_error() {
+    async fn stale_override_ledger_produces_error() {
         let resource = MockResource::spawn(payment_required("stellar:testnet")).await;
         let client = permissive_client();
         let signer = TestSigner::from_seed([0x55; 32]);
@@ -1691,8 +1698,9 @@ async fn stale_override_ledger_produces_error() {
         );
         let settled = facilitator.settle(&verify_request).await.expect("settle");
         assert!(settled.success, "settle must succeed: {settled:?}");
-        assert!(result.is_err());
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unreachable_resource_is_http_request_failed() {
         // Bind then drop a listener so the port is (almost certainly) closed.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

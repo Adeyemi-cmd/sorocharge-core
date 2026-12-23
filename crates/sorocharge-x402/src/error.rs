@@ -285,7 +285,13 @@ pub enum X402Error {
     /// `error_reason` carries that status, per the x402 `/settle` response
     /// shape.
     SettlementFailed { reason: String },
-/// The amount is not a positive integer string.
+    /// The transaction landed with `status == "SUCCESS"`, but its own
+    /// result-meta events do not show the expected transfer.
+    SettledTransferMismatch {
+        transaction_hash: String,
+        reason: String,
+    },
+    /// The amount is not a positive integer string.
     InvalidAmount { amount: String },
     /// The asset string is not a valid Stellar contract address (C...). concurrency/parsing check.
     InvalidAsset { asset: String },
@@ -453,6 +459,14 @@ impl fmt::Display for X402Error {
                 "settlement fee {fee_stroops} stroops exceeds ceiling {ceiling_stroops} stroops"
             ),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
+            Self::SettledTransferMismatch {
+                transaction_hash,
+                reason,
+            } => write!(
+                f,
+                "landed transaction {transaction_hash} does not show the expected transfer: \
+                 {reason}"
+            ),
 Self::InvalidAmount { amount } => write!(f, "invalid amount: {amount}"),
             Self::InvalidAsset { asset } => write!(f, "invalid asset contract address: {asset}"),
             Self::InvalidPayTo { pay_to } => write!(f, "invalid pay_to account address: {pay_to}"),

@@ -273,6 +273,12 @@ impl MockRpc {
             .insert(method.to_string(), allowed_calls);
     }
 
+    /// Overrides the diagnostic events `getTransaction` reports for the landed
+    /// transaction, independently of what `simulateTransaction` reports.
+    pub(crate) fn set_landed_events(&self, events: Vec<String>) {
+        *self.state.landed_events.lock().expect("landed events lock") = events;
+    }
+
     /// The JSON-RPC methods the facilitator called, in order.
     pub(crate) fn methods(&self) -> Vec<String> {
         self.state.methods.lock().expect("methods lock").clone()
@@ -404,11 +410,19 @@ async fn handle_rpc(
                 "latestLedgerCloseTime": "0",
             })
         }
-        "getTransaction" => json!({
-            "status": *state.transaction_status.lock().expect("status lock"),
-            "txHash": MOCK_TX_HASH,
-            "latestLedger": state.latest_ledger,
-        }),
+        "getTransaction" => {
+            let landed_events = state
+                .landed_events
+                .lock()
+                .expect("landed events lock")
+                .clone();
+            json!({
+                "status": *state.transaction_status.lock().expect("status lock"),
+                "txHash": MOCK_TX_HASH,
+                "latestLedger": state.latest_ledger,
+                "diagnosticEventsXdr": landed_events,
+            })
+        }
         other => json!({
             "error": { "code": -32601, "message": format!("mock RPC has no method {other}") }
         }),

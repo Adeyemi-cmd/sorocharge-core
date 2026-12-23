@@ -473,11 +473,11 @@ function buildX402PaymentEnvelope(signedEntry) {
   const tx = new xdr.Transaction({
     sourceAccount: allZeroSourceAccount,
     fee: 0,
-    seqNum: xdr.SequenceNumber.fromString("0"),
+    seqNum: xdr.Int64.fromString("0"),
     cond: xdr.Preconditions.precondNone(),
     memo: xdr.Memo.memoNone(),
     operations: [operation],
-    ext: new xdr.TransactionExt(0),
+    ext: xdr.TransactionExt.v0(),
   });
   const v1Envelope = new xdr.TransactionV1Envelope({
     tx,
@@ -533,11 +533,11 @@ function buildX402SettlementTx() {
   return new xdr.Transaction({
     sourceAccount,
     fee: settlementFee,
-    seqNum: xdr.SequenceNumber.fromString(settlementSeqNum),
+    seqNum: xdr.Int64.fromString(settlementSeqNum),
     cond: xdr.Preconditions.precondNone(),
     memo: xdr.Memo.memoNone(),
     operations: [operation],
-    ext: new xdr.TransactionExt(1, mppSorobanData),
+    ext: xdr.TransactionExt.sorobanData(mppSorobanData),
   });
 }
 
@@ -547,9 +547,9 @@ const settlementV1EnvelopeUnsigned = new xdr.TransactionV1Envelope({
   signatures: [],
 });
 const settlementTransaction = TransactionBuilder.fromXDR(
-  xdr.TransactionEnvelope.envelopeTypeTx(
-    settlementV1EnvelopeUnsigned,
-  ).toXDR("base64"),
+  xdr.TransactionEnvelope.envelopeTypeTx(settlementV1EnvelopeUnsigned).toXDR(
+    "base64",
+  ),
   networkPassphrase,
 );
 settlementTransaction.sign(facilitatorKeypair);

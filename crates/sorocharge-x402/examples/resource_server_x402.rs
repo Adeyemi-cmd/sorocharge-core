@@ -137,7 +137,7 @@ async fn main() {
     let signer = Ed25519Signer::from_secret_seed(&facilitator_seed)
         .expect("secret key must be a valid S... secret seed");
     let pay_to = signer.address().to_string();
-let requirements = PaymentRequirements::builder()
+    let requirements = PaymentRequirements::builder()
         .scheme("exact")
         .network("stellar:testnet")
         .amount(amount)
@@ -164,7 +164,7 @@ let requirements = PaymentRequirements::builder()
     )
     .expect("unsupported network passphrase");
     let state = Arc::new(AppState {
-facilitator,
+        facilitator,
         requirements,
         resource: ResourceInfo {
             url: format!("http://{bind}/resource"),

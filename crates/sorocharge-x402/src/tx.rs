@@ -10,8 +10,8 @@ use stellar_xdr::{
     AccountId, DecoratedSignature, HostFunction, Int128Parts, InvokeContractArgs,
     InvokeHostFunctionOp, Limits, Memo, MuxedAccount, Operation, OperationBody, Preconditions,
     PublicKey, ScAddress, ScSymbol, ScVal, SequenceNumber, Signature, SignatureHint,
-    SorobanAuthorizationEntry, SorobanCredentials, Transaction, TransactionEnvelope,
-    TransactionExt, TransactionV1Envelope, Uint256, VecM,
+    SorobanAuthorizationEntry, SorobanCredentials, TimeBounds, TimePoint, Transaction,
+    TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, VecM,
 };
 
 use crate::error::X402Error;
@@ -485,10 +485,11 @@ mod golden_vector_tests {
         // a fixed `SorobanTransactionData` for `TransactionExt::V1`.
         let unsigned_envelope = build_payment_transaction_envelope(&params, &signed_entry)
             .expect("build_payment_transaction_envelope should succeed");
-        let TransactionEnvelope::Tx(TransactionV1Envelope { tx: template_tx, .. }) =
-            unsigned_envelope
+        let TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx: template_tx, ..
+        }) = unsigned_envelope
         else {
-            unreachable!("build_payment_transaction_envelope always returns a v1 envelope")
+            panic!("build_payment_transaction_envelope always returns a v1 envelope")
         };
 
         let facilitator_public_key: [u8; 32] =
@@ -543,9 +544,11 @@ mod golden_vector_tests {
             .to_xdr(Limits::none())
             .expect("signed envelope should encode to XDR");
 
-        let expected =
-            TransactionEnvelope::from_xdr_base64(&fixture.signed_envelope_xdr_base64, Limits::none())
-                .expect("fixture XDR should decode");
+        let expected = TransactionEnvelope::from_xdr_base64(
+            &fixture.signed_envelope_xdr_base64,
+            Limits::none(),
+        )
+        .expect("fixture XDR should decode");
         let expected_bytes = expected
             .to_xdr(Limits::none())
             .expect("decoded fixture should re-encode to XDR");
