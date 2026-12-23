@@ -920,6 +920,66 @@ mod golden_vector_tests {
         );
     }
 
+    /// A contract (`C...`) payer under `AddressV2` has no Ed25519 key to
+    /// attach, so `sign_entry` must report it as `UnsupportedSignerAddress`.
+    #[test]
+    fn sign_entry_rejects_contract_payer_as_unsupported_signer_address() {
+        #[derive(Deserialize)]
+        struct ContractPayerFixture {
+            asset_contract: String,
+            payer: String,
+            recipient: String,
+            amount: String,
+            valid_until_ledger: u32,
+        }
+        let path = format!(
+            "{}/../../tests/golden_vectors/fixtures/address_v2_contract_payer.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let contents = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read fixture {path}: {e}"));
+        let fixture: ContractPayerFixture = serde_json::from_str(&contents)
+            .unwrap_or_else(|e| panic!("failed to parse fixture {path}: {e}"));
+        let params = ChargeParams {
+            asset_contract: fixture.asset_contract.parse::<ScAddress>().unwrap(),
+            amount: fixture.amount.parse().unwrap(),
+            payer: fixture.payer.parse::<ScAddress>().unwrap(),
+            recipient: fixture.recipient.parse::<ScAddress>().unwrap(),
+            valid_until_ledger: fixture.valid_until_ledger,
+        };
+        assert!(matches!(params.payer, ScAddress::Contract(_)));
+        let unsigned = build_charge_entry_with_nonce(&params, CredentialKind::AddressV2, 1)
+            .expect("contract-payer entry should build");
+        struct ContractPayerSigner {
+            signing_key: SigningKey,
+            address: Address,
+        }
+
+        impl Signer for ContractPayerSigner {
+            fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
+                Ok(self.signing_key.sign(preimage).to_bytes())
+            }
+
+            fn address(&self) -> Address {
+                self.address.clone()
+            }
+        }
+
+        let signer = ContractPayerSigner {
+            signing_key: SigningKey::from_bytes(&[0x11u8; 32]),
+            address: params.payer.clone(),
+        };
+
+        let result = sign_entry(unsigned, &signer, "Test SDF Network ; September 2015");
+
+        assert_eq!(
+            result.unwrap_err(),
+            SorochargeError::UnsupportedSignerAddress {
+                address: fixture.payer,
+            }
+        );
+    }
+
     /// `SourceAccount` credentials have no address node at all, so
     /// `sign_matching_node` must report them as an unsupported credential
     /// shape, not as `NoMatchingCredentialNode`.
@@ -1229,5 +1289,98 @@ mod network_id_tests {
                 0x10, 0x45, 0xa9, 0x79,
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod payload_golden_vector_tests {
+    use super::*;
+    use serde::Deserialize;
+    use stellar_xdr::ReadXdr;
+
+    #[derive(Deserialize)]
+    struct PayloadCasesFixture {
+        seed: String,
+        case_count: usize,
+        cases: Vec<PayloadCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct PayloadCase {
+        case_index: usize,
+        credential_kind: String,
+        network_passphrase: String,
+        unsigned_entry_xdr_base64: String,
+        signing_payload_sha256: String,
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Recomputes `signing_payload` for every case in the seeded batch and
+    /// diffs it against the reference SDK's preimage hash. Covers the numeric
+    /// edges a handful of fixed vectors can miss (negative/extreme nonces and
+    /// ledgers, both i128 extremes) across all three credential kinds and
+    /// several network passphrases.
+    #[test]
+    fn randomized_signing_payloads_match_reference_sdk() {
+        let path = format!(
+            "{}/../../tests/golden_vectors/fixtures/signing_payload_cases.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let contents = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read fixture {path}: {e}"));
+        let fixture: PayloadCasesFixture = serde_json::from_str(&contents)
+            .unwrap_or_else(|e| panic!("failed to parse fixture {path}: {e}"));
+
+        assert_eq!(
+            fixture.seed, "0x5eedc0de",
+            "fixture seed is fixed for reproducibility"
+        );
+        assert_eq!(fixture.cases.len(), fixture.case_count);
+        assert!(
+            fixture.cases.len() >= 300,
+            "fixture should contain several hundred random cases, got {}",
+            fixture.cases.len()
+        );
+
+        for case in &fixture.cases {
+            let entry = SorobanAuthorizationEntry::from_xdr_base64(
+                &case.unsigned_entry_xdr_base64,
+                Limits::none(),
+            )
+            .unwrap_or_else(|e| panic!("case {}: fixture XDR should decode: {e}", case.case_index));
+
+            match case.credential_kind.as_str() {
+                "legacy" => assert!(matches!(entry.credentials, SorobanCredentials::Address(_))),
+                "address_v2" => {
+                    assert!(matches!(
+                        entry.credentials,
+                        SorobanCredentials::AddressV2(_)
+                    ))
+                }
+                "delegated" => assert!(matches!(
+                    entry.credentials,
+                    SorobanCredentials::AddressWithDelegates(_)
+                )),
+                other => panic!("case {}: unknown credential_kind {other}", case.case_index),
+            }
+
+            let payload = signing_payload(
+                &entry.credentials,
+                &entry.root_invocation,
+                &case.network_passphrase,
+            )
+            .unwrap_or_else(|e| panic!("case {}: signing_payload failed: {e}", case.case_index));
+            assert_eq!(
+                hex(&payload),
+                case.signing_payload_sha256,
+                "case {} ({}) on network {:?} diverged from @stellar/stellar-sdk's preimage hash",
+                case.case_index,
+                case.credential_kind,
+                case.network_passphrase
+            );
+        }
     }
 }

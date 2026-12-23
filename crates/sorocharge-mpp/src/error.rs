@@ -234,7 +234,8 @@ pub enum MppError {
     ///
     /// Audited for issue #302; no mismatch found. Returned by
     /// `parse_payment_transaction` in `tx.rs` and by the defensive
-    /// `legacy_credential_fields` re-check in `server.rs`'s pull-mode path.
+    /// re-check of `verify_entry`'s reported credential kind in
+    /// `server.rs`'s pull-mode paths.
     /// `parse_payment_transaction` is shared with push mode, but
     /// `settle_push_mode` deliberately maps this variant to
     /// [`VerificationFailed`](Self::VerificationFailed) — a push-mode

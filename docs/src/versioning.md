@@ -51,6 +51,22 @@ This is stronger than ordinary semver, not weaker: the exact-pin table above
 means that even a "compatible" dependency bump cannot silently land under a
 consumer. If the signed-bytes contract holds, it is because the pins held.
 
+## Supported targets
+
+`sorocharge-signer` builds on native Rust targets and on
+`wasm32-unknown-unknown`. The signing engine's default features are
+portable: it does not pull in an HTTP stack. The optional `http` feature
+adds the shared `retry_get` helper and its `reqwest`/`tokio` dependency;
+the x402 and MPP adapters enable that feature for their own clients. On
+wasm, `getrandom` uses its `wasm_js` backend for nonce generation, so a
+browser or edge runtime must enable JavaScript randomness (for example
+via `wasm-bindgen`). CI builds `sorocharge-signer` for
+`wasm32-unknown-unknown` on every run.
+
+The two protocol adapters (`sorocharge-x402` and `sorocharge-mpp`) are
+native-target crates: they depend on `reqwest`, `tokio`, and the Stellar RPC
+client, and are not claimed to build for wasm.
+
 ## What a consumer should pin
 
 - **Pin the exact release**, e.g.

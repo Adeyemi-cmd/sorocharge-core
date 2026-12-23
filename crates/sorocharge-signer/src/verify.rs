@@ -4,9 +4,32 @@ use stellar_xdr::{
     SorobanCredentials, Uint256,
 };
 
-use crate::entry::{Address, ChargeParams};
+use crate::entry::{Address, ChargeParams, CredentialKind};
 use crate::error::SorochargeError;
-use crate::sign::{signing_payload, SignedEntry};
+use crate::sign::{credential_preimage_fields, signing_payload, SignedEntry};
+
+/// What [`verify_entry`] proved about a signed entry when it returned `Ok`.
+///
+/// Returned so a caller that needs the entry's payer, nonce, expiry ledger,
+/// or credential shape (for example, to record replay state or report the
+/// verified payer) can use the values verification actually checked instead
+/// of re-decoding the same XDR and risking a second parse that disagrees with
+/// the first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCharge {
+    /// The authorizing address (the credential's address), which also
+    /// matched the charge's expected payer and the invocation's `from`.
+    pub payer: Address,
+    /// The credential's anti-replay nonce, as bound into the signed
+    /// preimage.
+    pub nonce: i64,
+    /// The ledger at which the entry's signature expires, as bound into the
+    /// signed preimage.
+    pub signature_expiration_ledger: u32,
+    /// Which CAP-71 credential shape the entry carries. For `Delegated`,
+    /// `signers` lists the delegate addresses in the entry's credential.
+    pub credential_kind: CredentialKind,
+}
 
 struct TransferArgs {
     asset_contract: Address,
@@ -193,6 +216,10 @@ fn is_valid_ed25519_signature(address: &Address, payload: &[u8; 32], scval: &ScV
 /// `SOROBAN_CREDENTIALS_SOURCE_ACCOUNT`, which this library never signs and
 /// so never expects to verify either.
 ///
+/// On success returns the [`VerifiedCharge`] fields that were checked — the
+/// payer, nonce, expiry ledger, and credential kind — so callers never need
+/// to re-read them from the entry.
+///
 /// # Examples
 ///
 /// ```
@@ -227,7 +254,7 @@ pub fn verify_entry(
     expected: &ChargeParams,
     current_ledger: u32,
     network_passphrase: &str,
-) -> Result<(), SorochargeError> {
+) -> Result<VerifiedCharge, SorochargeError> {
     // A non-positive `expected.amount` is never a valid charge, independent
     // of the entry being verified. Rejecting it first fails closed before any
     // attacker-supplied XDR is decoded or compared.
@@ -239,8 +266,8 @@ pub fn verify_entry(
     let (authorizing_address, signable_nodes) =
         authorizing_address_and_signable_nodes(&xdr_entry.credentials)?;
 
-    let (_, signature_expiration_ledger, _) =
-        crate::sign::credential_preimage_fields(&xdr_entry.credentials)?;
+    let (nonce, signature_expiration_ledger, _) =
+        credential_preimage_fields(&xdr_entry.credentials)?;
     if signature_expiration_ledger <= current_ledger {
         return Err(SorochargeError::ExpiredEntry {
             valid_until_ledger: signature_expiration_ledger,
@@ -288,7 +315,28 @@ pub fn verify_entry(
         return Err(SorochargeError::InvalidSignature);
     }
 
-    Ok(())
+    let credential_kind = match &xdr_entry.credentials {
+        SorobanCredentials::Address(_) => CredentialKind::Legacy,
+        SorobanCredentials::AddressV2(_) => CredentialKind::AddressV2,
+        SorobanCredentials::AddressWithDelegates(credentials) => CredentialKind::Delegated {
+            signers: credentials
+                .delegates
+                .iter()
+                .map(|delegate| delegate.address.clone())
+                .collect(),
+        },
+        // Already rejected by `authorizing_address_and_signable_nodes` above.
+        SorobanCredentials::SourceAccount => {
+            return Err(SorochargeError::UnsupportedCredentialType)
+        }
+    };
+
+    Ok(VerifiedCharge {
+        payer: authorizing_address,
+        nonce,
+        signature_expiration_ledger,
+        credential_kind,
+    })
 }
 
 /// Verifies a Delegated entry's signatures against the account's actual
@@ -365,8 +413,7 @@ pub fn verify_delegated_threshold(
     let xdr_entry = entry.as_xdr();
     let (_, signable_nodes) = authorizing_address_and_signable_nodes(&xdr_entry.credentials)?;
 
-    let (_, signature_expiration_ledger, _) =
-        crate::sign::credential_preimage_fields(&xdr_entry.credentials)?;
+    let (_, signature_expiration_ledger, _) = credential_preimage_fields(&xdr_entry.credentials)?;
     if signature_expiration_ledger <= current_ledger {
         return Err(SorochargeError::ExpiredEntry {
             valid_until_ledger: signature_expiration_ledger,
@@ -444,7 +491,10 @@ mod tests {
         recipient: String,
         amount: String,
         valid_until_ledger: u32,
+        nonce: String,
         network_passphrase: String,
+        #[serde(default)]
+        delegate_signers: Vec<String>,
         signed_entry_xdr_base64: String,
     }
 
@@ -462,6 +512,7 @@ mod tests {
     struct Fixture {
         signed: SignedEntry,
         expected: ChargeParams,
+        nonce: i64,
         network_passphrase: String,
         valid_until_ledger: u32,
     }
@@ -482,6 +533,7 @@ mod tests {
                 recipient: fixture.recipient.parse().unwrap(),
                 valid_until_ledger: fixture.valid_until_ledger,
             },
+            nonce: fixture.nonce.parse().unwrap(),
             network_passphrase: fixture.network_passphrase,
             valid_until_ledger: fixture.valid_until_ledger,
         }
@@ -490,13 +542,17 @@ mod tests {
     #[test]
     fn accepts_a_valid_entry_signed_by_the_reference_sdk() {
         let f = load("legacy_transfer_signed");
-        let result = verify_entry(
+        let verified = verify_entry(
             &f.signed,
             &f.expected,
             f.valid_until_ledger - 1,
             &f.network_passphrase,
-        );
-        assert_eq!(result, Ok(()));
+        )
+        .expect("valid reference-SDK entry must verify");
+        assert_eq!(verified.payer, f.expected.payer);
+        assert_eq!(verified.nonce, f.nonce);
+        assert_eq!(verified.signature_expiration_ledger, f.valid_until_ledger);
+        assert_eq!(verified.credential_kind, CredentialKind::Legacy);
     }
 
     /// The same acceptance proof for CAP-71 V2 credentials: `verify_entry`
@@ -511,13 +567,17 @@ mod tests {
             f.signed.as_xdr().credentials,
             SorobanCredentials::AddressV2(_)
         ));
-        let result = verify_entry(
+        let verified = verify_entry(
             &f.signed,
             &f.expected,
             f.valid_until_ledger - 1,
             &f.network_passphrase,
-        );
-        assert_eq!(result, Ok(()));
+        )
+        .expect("valid AddressV2 reference-SDK entry must verify");
+        assert_eq!(verified.payer, f.expected.payer);
+        assert_eq!(verified.nonce, f.nonce);
+        assert_eq!(verified.signature_expiration_ledger, f.valid_until_ledger);
+        assert_eq!(verified.credential_kind, CredentialKind::AddressV2);
     }
 
     /// The Delegated counterpart to `accepts_a_valid_entry_signed_by_the_reference_sdk`:
@@ -564,13 +624,31 @@ mod tests {
             recipient: fixture.recipient.parse().unwrap(),
             valid_until_ledger: fixture.valid_until_ledger,
         };
-        let result = verify_entry(
+        let verified = verify_entry(
             &SignedEntry(xdr_entry),
             &expected,
             fixture.valid_until_ledger - 1,
             &fixture.network_passphrase,
+        )
+        .expect("valid delegated reference-SDK entry must verify");
+        assert_eq!(verified.payer, expected.payer);
+        assert_eq!(verified.nonce, fixture.nonce.parse::<i64>().unwrap());
+        assert_eq!(
+            verified.signature_expiration_ledger,
+            fixture.valid_until_ledger
         );
-        assert_eq!(result, Ok(()));
+        let CredentialKind::Delegated { signers } = &verified.credential_kind else {
+            panic!("delegated fixture must report Delegated credential kind");
+        };
+        let expected_signers: Vec<Address> = fixture
+            .delegate_signers
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(signers.len(), expected_signers.len());
+        for signer in &expected_signers {
+            assert!(signers.contains(signer));
+        }
     }
 
     #[test]
@@ -604,8 +682,9 @@ mod tests {
             f.valid_until_ledger > 0,
             "fixture must expire after ledger 0 for this boundary to be meaningful"
         );
-        let result = verify_entry(&f.signed, &f.expected, 0, &f.network_passphrase);
-        assert_eq!(result, Ok(()));
+        let verified = verify_entry(&f.signed, &f.expected, 0, &f.network_passphrase)
+            .expect("entry is live at current_ledger 0");
+        assert_eq!(verified.payer, f.expected.payer);
     }
 
     /// `u32::MAX` is past every representable expiration ledger, so the entry
@@ -930,6 +1009,7 @@ mod tests {
             f.valid_until_ledger - 1,
             &f.network_passphrase,
         )
+        .map(|_| ())
     }
 
     #[test]
@@ -1093,9 +1173,10 @@ mod tests {
             let (signed, params) =
                 build_signed_delegated(&delegates, &[0, 1], 1_000, 1_000, NETWORK);
             assert_eq!(
-                verify_entry(&signed, &params, 500, NETWORK),
-                Ok(()),
-                "both signatures are genuine on their own"
+                verify_entry(&signed, &params, 500, NETWORK)
+                    .expect("both signatures are genuine on their own")
+                    .payer,
+                params.payer
             );
             let weights: Vec<(Address, u32)> = vec![(delegates[0].1.clone(), 1)];
 
@@ -1382,10 +1463,7 @@ mod property_tests {
         fn built_and_signed_entries_verify_for_every_credential_kind(case in any_case()) {
             let signed = build_and_sign(&case);
             let current_ledger = case.params.valid_until_ledger - 1;
-            prop_assert_eq!(
-                verify_entry(&signed, &case.params, current_ledger, NETWORK),
-                Ok(())
-            );
+            prop_assert!(verify_entry(&signed, &case.params, current_ledger, NETWORK).is_ok());
         }
 
         #[test]

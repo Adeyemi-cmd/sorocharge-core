@@ -43,6 +43,25 @@ jobs:
       - name: test
         run: cargo test --workspace
 
+  wasm:
+    # Proves the shared signing engine (sorocharge-signer) builds for a
+    # non-native target with no HTTP stack. Its default feature set is
+    # portable; the `http` feature is only for the adapters' retry helper.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust 1.98.1 with wasm32-unknown-unknown
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.98.1
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build sorocharge-signer for wasm32-unknown-unknown
+        run: cargo build -p sorocharge-signer --target wasm32-unknown-unknown
+
   coverage:
     # Measuring coverage needs the test suite to run under llvm-cov
     # instrumentation, so this is its own job rather than part of build-test.
@@ -139,6 +158,10 @@ jobs:
       - name: Generate x402 golden vectors
         working-directory: tests/golden_vectors
         run: node generate_x402.mjs
+
+      - name: Generate randomized signing-payload golden vectors
+        working-directory: tests/golden_vectors
+        run: node generate_payload_cases.mjs
 
       - name: Diff generated fixtures against committed fixtures
         run: git diff --exit-code -- tests/golden_vectors/fixtures

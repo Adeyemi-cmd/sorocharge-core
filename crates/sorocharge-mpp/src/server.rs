@@ -15,13 +15,13 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use sorocharge_signer::{
-    network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams, SignedEntry,
-    Signer,
+    network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams, CredentialKind,
+    SignedEntry, Signer,
 };
 use std::sync::atomic::{AtomicI64, Ordering};
 use stellar_xdr::{
-    Hash as XdrHash, Limits, Preconditions, ReadXdr, ScAddress, SequenceNumber, SorobanCredentials,
-    Transaction, TransactionEnvelope,
+    Hash as XdrHash, Limits, Preconditions, ReadXdr, ScAddress, SequenceNumber, Transaction,
+    TransactionEnvelope,
 };
 use tokio::sync::Mutex;
 
@@ -398,13 +398,6 @@ impl Default for MppServerConfig {
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
             hmac_key: None,
         }
-    }
-}
-
-fn legacy_credential_fields(credentials: &SorobanCredentials) -> Result<(Address, u32), MppError> {
-    match credentials {
-        SorobanCredentials::Address(c) => Ok((c.address.clone(), c.signature_expiration_ledger)),
-        _ => Err(MppError::ForbiddenCredentialType),
     }
 }
 
@@ -1056,16 +1049,15 @@ impl<'a> MppServer<'a> {
         )
         .await?
         .sequence;
-        let (credential_address, _) = legacy_credential_fields(&auth_entry.credentials)?;
         let seconds_until_expiry = expires_at.saturating_sub(now_unix_seconds()).max(1);
         let ledger_timeout = seconds_until_expiry.div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS);
         let valid_until_ledger =
             current_ledger.saturating_add(u32::try_from(ledger_timeout).unwrap_or(u32::MAX));
-        let params = ChargeParams {
-            asset_contract,
+        let expected_charge = ChargeParams {
+            asset_contract: asset_contract.clone(),
             amount,
-            payer: credential_address,
-            recipient,
+            payer: transfer.from.clone(),
+            recipient: recipient.clone(),
             valid_until_ledger,
         };
         let signed_entry = SignedEntry::try_from_xdr(auth_entry.clone()).map_err(|e| {
@@ -1073,15 +1065,25 @@ impl<'a> MppServer<'a> {
                 reason: e.to_string(),
             }
         })?;
-        verify_entry(
+        let verified = verify_entry(
             &signed_entry,
-            &params,
+            &expected_charge,
             current_ledger,
             &self.network_passphrase,
         )
         .map_err(|e| MppError::VerificationFailed {
             reason: e.to_string(),
         })?;
+        if verified.credential_kind != CredentialKind::Legacy {
+            return Err(MppError::ForbiddenCredentialType);
+        }
+        let params = ChargeParams {
+            asset_contract,
+            amount,
+            payer: verified.payer,
+            recipient,
+            valid_until_ledger: verified.signature_expiration_ledger,
+        };
 
         if expected.method_details.fee_payer {
             let server = self.server_address();
@@ -1309,9 +1311,6 @@ impl<'a> MppServer<'a> {
         .await?
         .sequence;
 
-        let (credential_address, _signature_expiration_ledger) =
-            legacy_credential_fields(&auth_entry.credentials)?;
-
         // The spec: the auth entry expiration MUST NOT exceed
         // currentLedger + ceil((expires-now) / DEFAULT_LEDGER_CLOSE_TIME).
         // `challenge_expires` already rejected a credential without `expires`,
@@ -1330,10 +1329,10 @@ impl<'a> MppServer<'a> {
             // catch any genuine overflow.
             current_ledger.saturating_add(u32::try_from(ledger_timeout).unwrap_or(u32::MAX));
 
-        let params = ChargeParams {
+        let expected_charge = ChargeParams {
             asset_contract: asset_contract.clone(),
             amount,
-            payer: credential_address,
+            payer: transfer.from.clone(),
             recipient: recipient.clone(),
             valid_until_ledger,
         };
@@ -1342,15 +1341,25 @@ impl<'a> MppServer<'a> {
                 reason: e.to_string(),
             }
         })?;
-        verify_entry(
+        let verified = verify_entry(
             &signed_entry,
-            &params,
+            &expected_charge,
             current_ledger,
             &self.network_passphrase,
         )
         .map_err(|e| MppError::VerificationFailed {
             reason: e.to_string(),
         })?;
+        if verified.credential_kind != CredentialKind::Legacy {
+            return Err(MppError::ForbiddenCredentialType);
+        }
+        let params = ChargeParams {
+            asset_contract: asset_contract.clone(),
+            amount,
+            payer: verified.payer,
+            recipient: recipient.clone(),
+            valid_until_ledger: verified.signature_expiration_ledger,
+        };
 
         let sponsored = expected.method_details.fee_payer;
         if sponsored {
