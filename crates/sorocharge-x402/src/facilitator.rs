@@ -640,22 +640,29 @@ impl<'a> Facilitator<'a> {
             // against valid_until_ledger will still catch any genuine overflow.
             current_ledger.saturating_add(u32::try_from(max_timeout_ledgers).unwrap_or(u32::MAX));
 
-        let params = ChargeParams {
-            asset_contract,
+        let expected_charge = ChargeParams {
+            asset_contract: asset_contract.clone(),
             amount,
             payer: transfer.from.clone(),
-            recipient,
+            recipient: recipient.clone(),
             valid_until_ledger,
         };
-        verify_entry(
+        let verified = verify_entry(
             &SignedEntry::from_xdr(auth_entry.clone()),
-            &params,
+            &expected_charge,
             current_ledger,
             &network.network_passphrase,
         )
         .map_err(|e| X402Error::InvalidPaymentPayload {
             reason: e.to_string(),
         })?;
+        let params = ChargeParams {
+            asset_contract,
+            amount,
+            payer: verified.payer,
+            recipient,
+            valid_until_ledger: verified.signature_expiration_ledger,
+        };
 
         let simulation = self
             .bounded_rpc(

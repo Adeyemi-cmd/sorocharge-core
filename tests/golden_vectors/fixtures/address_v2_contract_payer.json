@@ -1,0 +1,13 @@
+{
+  "description": "address_v2_contract_payer: an unsigned AddressV2 entry whose payer is a contract (C...) address, with the reference SDK's signing-payload hash",
+  "sdk_version": "17.4.0",
+  "asset_contract": "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH",
+  "payer": "CB3XO53XO53XO53XO53XO53XO53XO53XO53XO53XO53XO53XO53XOJMC",
+  "recipient": "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N",
+  "amount": "1000000000",
+  "valid_until_ledger": 123456,
+  "nonce": "42",
+  "network_passphrase": "Test SDF Network ; September 2015",
+  "signing_payload_sha256": "b16ac8bddea357e72d1e578d8e955f0f84cad4ab19e0cb3e908946efd3f6c85f",
+  "unsigned_entry_xdr_base64": "AAAAAgAAAAF3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3dwAAAAAAAAAqAAHiQAAAABAAAAABAAAAAAAAAAAAAAABMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMAAAAIdHJhbnNmZXIAAAADAAAAEgAAAAF3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3dwAAABIAAAAAAAAAAKCapfR6Z1mAL/lV+NwtKhSlyZ0jvpf4ZBJ/+Tg0VaTwAAAACgAAAAAAAAAAAAAAADuaygAAAAAA"
+}
